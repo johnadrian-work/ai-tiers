@@ -613,6 +613,14 @@ for workflow in .forgejo/workflows/verify.yml .github/workflows/verify.yml; do
   check "$workflow checks ai-wait" "$?" 0
   grep -q 'py_compile .*share/ai-background.py' "$REPO/$workflow"
   check "$workflow compiles ai-background.py" "$?" 0
+  awk '
+    /apt-get install .* git / { git_install = NR }
+    /uses: actions\/checkout@/ { checkout = NR }
+    /git config --global --add safe.directory "\$GITHUB_WORKSPACE"/ { trust = NR }
+    /name: Public tree hygiene/ { hygiene = NR }
+    END { exit !(git_install && git_install < checkout && checkout < trust && trust < hygiene) }
+  ' "$REPO/$workflow"
+  check "$workflow installs Git before checkout and trusts it before hygiene" "$?" 0
 done
 if [ "${AI_TEAM_REGRESSIONS_ONLY:-0}" = 1 ]; then
   echo "  $pass ok, $fail failed"

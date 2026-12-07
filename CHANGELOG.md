@@ -4,6 +4,7 @@
 
 - Poll layout assertions until the renderer and client status line are ready, with bounded waits and captured-pane timeout diagnostics.
 - Correct the README clone URL.
+- Trust the checkout directory in GitHub and Forgejo CI, and guard Git installation and trust ordering with regression checks.
 - Rollback: revert the 0.44.1 patch; no data migration is required.
 
 ## 0.44.0 — 2026-12-07
