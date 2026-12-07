@@ -2,6 +2,7 @@
 
 ## 0.44.1 — 2026-12-07
 
+- Preserve DETAIL redraw invalidation when zoom or resize arrives during an in-flight frame.
 - Share bounded tmux assertion polling with preset tests, including zoom checks and pane dumps on timeout.
 - Poll layout assertions until the renderer and client status line are ready, with bounded waits and captured-pane timeout diagnostics.
 - Correct the README clone URL.

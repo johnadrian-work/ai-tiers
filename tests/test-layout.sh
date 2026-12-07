@@ -93,6 +93,12 @@ CHECK
 poll_rc=$?
 check "Polling timeout fails with expected/actual and captured pane" "$poll_rc:$(grep -c 'expected 7, got 1' "$T/poll-timeout.log"):$(grep -c 'partial roster: 1 idle' "$T/poll-timeout.log")" "1:1:1"
 
+# Run the real DETAIL process with a resize held inside an in-flight frame.
+python3 -I "$REPO/tests/test-pane-redraw.py" > "$T/redraw.log" 2>&1
+redraw_rc=$?
+check "DETAIL retains resize invalidation during drawing" "$redraw_rc" 0
+[ "$redraw_rc" = 0 ] || cat "$T/redraw.log"
+
 # Poll the rendered pane, allowing slow redraws under concurrent suite load.
 wait_pane() {
   local target=$1 pattern=$2 forbidden=${3:-} attempt rendered

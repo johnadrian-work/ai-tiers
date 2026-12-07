@@ -571,6 +571,11 @@ while :; do
   new="$agent $(stat -c '%s %y' "$run/$agent.status" "$run/$agent.log" "$run/$agent.cur" "$run/$agent.phases" "$run/verdicts.jsonl" 2>/dev/null | tr '\n' ' ')$(size cols)x$(size lines)"
   [ "$detail" = 1 ] && new+=" ${ST[$agent]} ${Q[$agent]} ${ROLE[$agent]} ${MODEL[$agent]} ${END[$agent]} ${UNSEEN[$agent]} $visible"
   case "$(cat "$run/$agent.status" 2>/dev/null)" in running|stalled) new+=" $(date +%s)" ;; esac
-  if [ "$new" != "$sig" ]; then printf '\033[H'; if [ "$detail" = 1 ]; then draw_detail; else draw; fi; sig="$new"; fi
+  if [ "$new" != "$sig" ]; then
+    # Cache before drawing so a WINCH during the frame can invalidate it.
+    sig="$new"
+    printf '\033[H'
+    if [ "$detail" = 1 ]; then draw_detail; else draw; fi
+  fi
   sleep 1 & wait $!
 done
