@@ -1,0 +1,32 @@
+# Worker secrets (Claude and Codex): one absolute or ~/ path/glob per line.
+# Shared by Claude denyRead/Read rules and Codex native permission profiles.
+# Extend with AI_SANDBOX_DENY_EXTRA, newline-separated paths, same syntax.
+~/.ssh
+~/.git-credentials
+~/.gitea-token*
+~/.netrc
+~/.aws
+~/.config/gh
+~/.codex
+# CLI authentication happens outside the Bash sandbox; tools must not read OAuth.
+~/.claude/.credentials.json
+~/.gnupg
+# Home root and nested dotenv files, including .env.local / .env.production.
+~/.env*
+~/**/.env*
+# {uid} expands to the numeric worker user's uid before generating settings.
+/tmp/tmux-{uid}
+/run/user/{uid}
+# Expanded at runtime for --write under this root: siblings + metadata, except own wt.
+~/.ai-runs
+~/.claude/projects
+~/.gemini
+~/.antigravitycli
+~/.docker/config.json
+~/.kube
+~/.npmrc
+~/.config/gcloud
+~/.local/share/keyrings
+~/.config/aider
+# Cross-root glob: backend enforcement remains to be verified live.
+/**/.env*

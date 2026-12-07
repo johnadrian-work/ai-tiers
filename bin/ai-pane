@@ -1,0 +1,576 @@
+#!/bin/bash
+# ai-pane — what the user sees for one helper in an `ai-team` run (replaces `tail -F` on the raw log).
+#
+#   ai-pane <run_dir> <agent> [#hex]   live panel: state · task · activity / answer · verdicts
+#   ai-pane --bar <run_dir>            one line for the tmux status bar
+#   ai-pane --plan <run_dir>           live panel: the orchestrator's plan.md as a checklist (0.25.0)
+#
+# Reads files ai-task / ai-verdict write: <agent>.status, .tasks (ledger), .cur
+# (current task: n, start epoch, log offset), .prompt, .last.md, .log, verdicts.jsonl.
+# plan.md is written by the orchestrator (claude): one step per line, `- [ ]` todo · `- [~]` in progress · `- [x]` done.
+# DETAIL records viewed completions in the run dir; roster/focus use tmux window options.
+# --roster / --detail are internal team views; --bar accepts a width for the full status line.
+
+set -uo pipefail
+
+# Colours come from share/theme.sh (0.26.0), the same file ai-team reads: ink / muted / hint, the run colour only
+# for "working", status colours for ✓ ✗.
+# B is intentionally empty: no bold in a read-only panel — the border already says which pane is active.
+BIN="$(dirname "$(readlink -f "$0")")"
+# Byte-oriented filtering: keep valid UTF-8, drop invalid bytes, C0/C1 and ESC sequences.
+clean() {
+  local LC_ALL=C text='' chunk
+  while IFS= read -r -d '' chunk; do text+=$chunk; done
+  text+=$chunk
+  if [[ "$text" != *[!$'\040'-$'\176'$'\n']* ]]; then printf '%s' "$text"; return; fi
+  printf '%s' "$text" | LC_ALL=C sed -E $'s/\\x1b\\][^\\x07\\x1b]*(\\x07|\\x1b\\\\|$)|\\x1b\\[[0-?]*[ -/]*[@-~]|\\x1b.//g; s/\\xc2[\\x80-\\x9f]//g; s/([\\xc2-\\xdf][\\x80-\\xbf]|\\xe0[\\xa0-\\xbf][\\x80-\\xbf]|[\\xe1-\\xec\\xee-\\xef][\\x80-\\xbf]{2}|\\xed[\\x80-\\x9f][\\x80-\\xbf]|\\xf0[\\x90-\\xbf][\\x80-\\xbf]{2}|[\\xf1-\\xf3][\\x80-\\xbf]{3}|\\xf4[\\x80-\\x8f][\\x80-\\xbf]{2})|[\\x80-\\xff]/\\1/g; s/[\\x00-\\x09\\x0b-\\x1f\\x7f]//g'
+}
+num() { if [[ "$1" =~ ^[0-9]+$ ]]; then printf '%s' "$1"; else printf '%s' "$2"; fi; }
+if [ "${1:-}" = "--clean" ]; then clean; exit; fi
+phase_of() { python3 -I "$BIN/../share/phases.py" classify "$1"; }
+if [ "${1:-}" = "--phase" ]; then phase_of "${2:-}"; exit; fi
+
+# shellcheck source=../share/config.sh
+. "$BIN/../share/config.sh" || exit 1
+# shellcheck source=../share/theme.sh
+. "$BIN/../share/theme.sh" || { echo "ai-pane: missing $BIN/../share/theme.sh (theme)" >&2; exit 1; }
+TXT=$(ansi "$T_INK"); MUTED=$(ansi "$T_MUTED"); HINT=$(ansi "$T_HINT"); RUN=$(ansi "$T_RUN")
+OK=$(ansi "$T_OK"); BAD=$(ansi "$T_BAD"); B=''; NC=$'\033[0m'
+ATT=$(ansi "$T_ATT")
+NC+=$TXT
+if [ -n "$T_GROUND" ]; then
+  h=${T_GROUND#\#}
+  printf -v ground "\033[48;2;%d;%d;%dm" "$((16#${h:0:2}))" "$((16#${h:2:2}))" "$((16#${h:4:2}))"
+  NC+=$ground
+fi
+PAD="  "
+
+pane_terminal=0; [ ! -t 1 ] || pane_terminal=1
+size() {
+  if [ "$pane_terminal" = 1 ] && [ -n "${TMUX_PANE:-}" ]; then
+    case "$1" in cols) tmux display-message -p -t "$TMUX_PANE" '#{pane_width}';; lines) tmux display-message -p -t "$TMUX_PANE" '#{pane_height}';; esac
+  else tput "$1"; fi
+}
+count_verdicts() {  # Count complete, valid verdict records only; optional agent/verdict filters.
+  python3 -I - "$1/verdicts.jsonl" "${2:-}" "${3:-}" <<'COUNT'
+import json, sys
+n=0
+try:
+    with open(sys.argv[1], 'rb') as f:
+        for line in f:
+            try: d=json.loads(line)
+            except (ValueError, UnicodeError): continue
+            if not isinstance(d, dict): continue
+            task=d.get('task')
+            if not isinstance(d.get('agent'), str) or not d['agent']: continue
+            if isinstance(task, bool) or not isinstance(task, (int,str)) or not str(task).isascii() or not str(task).isdigit(): continue
+            d['verdict'] = {'confirmat': 'confirmed', 'respins': 'rejected'}.get(str(d.get('verdict')), d.get('verdict'))
+            if d.get('verdict') not in ('confirmed','partial','rejected'): continue
+            if sys.argv[2] and d['agent'] != sys.argv[2]: continue
+            if sys.argv[3] and d['verdict'] != sys.argv[3]: continue
+            n+=1
+except OSError: pass
+print(n)
+COUNT
+}
+tasks_done() { [ -f "$1" ] || { echo 0; return; }; grep -cv $'\tstart\t' "$1"; }
+dur() { local s=$1; [ "$s" -ge 0 ] || s=0; [ "$s" -lt 60 ] && echo "${s}s" || printf '%dm%02ds' $((s/60)) $((s%60)); }
+
+
+# plan.md → one "<mark>\t<text>" row per step (mark: x done · ~ in progress · space todo); other lines are ignored
+plan_rows() {
+  # Preserve checklist separators before removing C0 controls.
+  tr '\t' ' ' 2>/dev/null < "$1" | clean | awk 'match($0, /^[[:space:]]*([-*]|[0-9]+\.)[[:space:]]+\[[ xX~]\]/) {
+         s = substr($0, RSTART, RLENGTH); c = substr(s, length(s) - 1, 1); if (c == "X") c = "x"
+         t = substr($0, RSTART + RLENGTH); sub(/^[[:space:]]+/, "", t)
+         # the text goes to the terminal of the user: no escape sequences, no CR (a CRLF file erased every step), no tabs
+         print c "\t" t }'
+}
+
+clip_cells() {
+  python3 -I -c 'import sys,unicodedata as u
+s=sys.argv[1]; n=max(1,int(sys.argv[2]))
+def w(c): return 0 if u.category(c) in ("Mn","Me","Cf","Cc") else 2 if u.east_asian_width(c) in ("W","F") else 1
+if sum(map(w,s))<=n: print(s,end="")
+else:
+ out=""; used=0
+ for c in s:
+  if used+w(c)>n-1: break
+  out+=c; used+=w(c)
+ print(out+"…",end="")' "$1" "$2"
+}
+
+if [ "${1:-}" = "--plan" ]; then
+  run="${2:-}"; [ -d "$run" ] || { echo "usage: ai-pane --plan <run_dir>" >&2; exit 2; }
+  f="$run/plan.md"
+  draw_plan() {
+    local cols rows w n d=0 cur=-1 todo=-1 i c t lbl="PLAN"
+    cols=$(num "$(size cols)" 80); rows=$(num "$(size lines)" 10); w=$(( cols - 6 )); [ "$w" -lt 3 ] && w=3; [ "$rows" -lt 1 ] && rows=1
+    local steps=(); mapfile -t steps < <(plan_rows "$f")
+    n=${#steps[@]}
+    for i in "${!steps[@]}"; do
+      c=${steps[$i]%%$'\t'*}
+      # the step to keep in sight: the first one in progress; without any, the first one not done
+      case "$c" in
+        x)   d=$((d+1)) ;;
+        '~') [ "$cur" -lt 0 ] && cur=$i ;;
+        *)   [ "$todo" -lt 0 ] && todo=$i ;;
+      esac
+    done
+    [ "$cur" -lt 0 ] && cur=$todo
+    # progress on the border, next to the label: every row of the pane is left for steps
+    [ "$n" -gt 0 ] && lbl="PLAN · $d/$n"
+    # only when this IS the plan pane (stdout on its terminal): run from another pane with the output captured —
+    # claude checking the panel from its Bash tool — it renamed that pane to "PLAN · d/n" (0.26.0, seen live)
+    [ -t 1 ] && [ -n "${TMUX:-}" ] && [ -n "${TMUX_PANE:-}" ] && tmux set -p -t "$TMUX_PANE" @label "$lbl" 2>/dev/null
+    printf '\033[H'
+    local output=()
+    if [ "$n" -eq 0 ]; then
+      if [ -s "$f" ]; then output+=("plan.md has no checklist lines")
+      else output+=("no steps yet · claude writes the plan here"); fi
+    elif [ "$d" -eq "$n" ]; then
+      output+=("All $n $([ "$n" -eq 1 ] && echo step || echo steps) done · last: ${steps[n-1]#*$'\t'}")
+    else
+      [ "$d" -eq 0 ] || output+=("✓ $d $([ "$d" -eq 1 ] && echo step || echo steps) done")
+      for i in "${!steps[@]}"; do
+        c=${steps[$i]%%$'\t'*}; t=${steps[$i]#*$'\t'}
+        if [ "$c" = '~' ]; then
+          local wrapped=()
+          mapfile -t wrapped < <(printf '● %s\n' "$t" | fold -s -w "$w")
+          output+=("${wrapped[@]}")
+        fi
+      done
+      if [ "$todo" -ge 0 ]; then
+        local remaining=0
+        for i in "${!steps[@]}"; do
+          [ "${steps[$i]%%$'\t'*}" != ' ' ] || remaining=$((remaining+1))
+        done
+        t="next: ${steps[$todo]#*$'\t'}"
+        [ "$remaining" -le 1 ] || t+=" (+$((remaining-1)) after)"
+        output+=("$t")
+      fi
+    fi
+    if [ "${AI_LAYOUT:-classic}" != classic ] && [ "$cur" -ge 0 ]; then
+      output=()
+      local start=$((cur-2)) capacity=$((cur-rows+1)) limit=$((w-8))
+      [ "$start" -ge "$capacity" ] || start=$capacity
+      [ "$start" -ge 0 ] || start=0
+      [ "$limit" -ge 1 ] || limit=1
+      for ((i=start; i<=cur; i++)); do
+        t=${steps[$i]#*$'\t'}
+        if [ "$i" -eq "$cur" ]; then
+          t=$(clip_cells "$t" "$limit")
+          output+=("● $t ← now")
+        else
+          case "${steps[$i]%%$'\t'*}" in x) output+=("✓ $t");; *) output+=("○ $t");; esac
+        fi
+      done
+      for ((i=cur+1; i<n && ${#output[@]}<rows; i++)); do
+        output+=("○ ${steps[$i]#*$'\t'}")
+      done
+    fi
+    for ((i=0; i<${#output[@]} && i<rows; i++)); do
+      [ "$i" -eq 0 ] || printf '\n'
+      t=$(clip_cells "${output[$i]}" "$w")
+      if [[ "$t" == *'← now' ]]; then printf '\033[1m'; fi
+      printf '%s%s%s%s\033[K' "$PAD" "$MUTED" "$t" "$NC"
+    done
+    printf '\033[J'
+  }
+  trap 'printf "\033[?25h"' EXIT
+  printf '\033[?25l'
+  sig=""
+  trap 'sig=""' WINCH
+  while :; do
+    # %y, not %Y: `[ ]` → `[x]` keeps the size, and a rewrite within the same second was never drawn
+    new="$(stat -c '%s %y' "$f" 2>/dev/null) $(size cols)x$(size lines)"
+    if [ "$new" != "$sig" ]; then draw_plan; sig="$new"; fi
+    sleep 1 & wait $!
+  done
+fi
+
+# Roster/focus live in tmux options; completion acknowledgements live in run-dir .seen files.
+# Every value comes from files another process may be writing right now: a half-written .cur / .status
+# (or a role with escape sequences) must never reach the arithmetic, an array subscript or the user's terminal.
+# Valid agent names = exact lines of share/agents.tsv (one per line); no pattern is built from the data.
+AGENT_NAMES=()
+while IFS= read -r x || [ -n "$x" ]; do [ -z "$x" ] || AGENT_NAMES+=("$x"); done < "$BIN/../share/agents.tsv" || { echo "ai-pane: missing $BIN/../share/agents.tsv" >&2; exit 1; }
+agent_ok() { local n; for n in "${AGENT_NAMES[@]}"; do [ "$n" != "$1" ] || return 0; done; return 1; }
+load_team() {  # [1 = light: the status bar needs no model and no activity text — no tail on every log]
+  local light=${1:-0} a role n t off model st now j q seen
+  ORDER=(); ST=(); ROLE=(); MODEL=(); TASK=(); T0=(); T1=(); Q=(); ACT=(); OFF=(); END=(); UNSEEN=()
+  now=$(date +%s)
+  [ -s "$run/team.env" ] || return 0
+  while IFS='=' read -r a role; do
+    agent_ok "$a" || continue
+    [ -z "${ST[$a]:-}" ] || continue   # a name twice in team.env: one row
+    ORDER+=("$a"); [ ! -s "$run/$a.role" ] || role=$(head -1 "$run/$a.role")
+    role=$(ai_role_alias "${role%% —*}" | clean); ROLE[$a]=${role:-auto}
+    st=$(head -c 32 "$run/$a.status" 2>/dev/null | head -1)
+    case "$st" in running|stalled|done|failed) ;; *) st=idle ;; esac   # empty (being written) = idle
+    q=0   # ai-task --bg: a job dir with neither started nor rc is still waiting for the agent
+    for j in "$run/jobs/$a".*/; do [ -d "$j" ] && [ ! -e "$j/started" ] && [ ! -e "$j/rc" ] && q=$((q+1)); done
+    Q[$a]=$q; [ "$st" = idle ] && [ "$q" -gt 0 ] && st=queued
+    ST[$a]=$st
+    n=""; t=""; off=""
+    [ ! -s "$run/$a.cur" ] || IFS=$' \t' read -r n t off < "$run/$a.cur"
+    TASK[$a]=$(num "$n" -); T0[$a]=$(num "$t" "$now"); OFF[$a]=$(num "$off" 0)
+    [ "${T0[$a]}" -le "$now" ] || T0[$a]=$now
+    T1[$a]=$(num "$(stat -c %Y "$run/$a.status" 2>/dev/null)" "$now")
+    ACT[$a]=$(num "$(stat -c %Y "$run/$a.log" 2>/dev/null)" 0)
+    END[$a]=""; UNSEEN[$a]=0
+    if [[ "$st" = "done" || "$st" = failed ]]; then
+      # Nanosecond mtime distinguishes completion from an earlier running render in the same second.
+      END[$a]=$(stat -c %.9Y "$run/$a.status" 2>/dev/null)
+      seen=""
+      [ ! -f "$run/$a.${TASK[$a]}.seen" ] || seen=$(head -c 128 "$run/$a.${TASK[$a]}.seen" | clean)
+      [[ "$seen" =~ ^[0-9]+[.][0-9]{9}$ && "$seen" = "${END[$a]}" ]] || UNSEEN[$a]=1
+    fi
+    MODEL[$a]=-
+    [ "$light" = 1 ] && continue
+    model=$(awk -F '\t' '$2 == "start" {m=$4} END {print m}' "$run/$a.tasks" 2>/dev/null | clean)
+    MODEL[$a]=${model:--}
+  done < "$run/team.env"
+}
+# ai-team starts every log with "AWAITING TASKS · <agent>" / "role: <role at start>": not activity, and the
+# role there is the one of the start (auto), not the one ai-task chose later
+header_off() { awk 'NR <= 2 && (/^AWAITING TASKS · / || /^ASTEPT SARCINI · / || /^role: / || /^rol: /) { next } { print }'; }
+declare -A ST ROLE MODEL TASK T0 T1 Q ACT OFF END UNSEEN PHASE
+declare -A OPT=()
+setopt() {  # only for the pane this process draws, only when the value changed
+  [ -t 1 ] && [ -n "${TMUX:-}" ] && [ -n "${TMUX_PANE:-}" ] || return 0
+  [ "${OPT[$1]-}" != "$2" ] || [ -z "${OPT[$1]+x}" ] || return 0
+  tmux set -p -t "$TMUX_PANE" "$1" "$2" 2>/dev/null; OPT[$1]=$2
+}
+cut_to() { local s=$1 w=$2; [ "$w" -ge 1 ] || return 0; [ "${#s}" -le "$w" ] || s="${s:0:$((w-1))}…"; printf '%s' "$s"; }
+v() { [ "$1" = - ] || printf '%s' "$1"; }
+plural() { if [ "$1" -eq 1 ]; then printf '%s %s' "$1" "$2"; else printf '%s %s' "$1" "$3"; fi; }
+agent_color() { case "$1" in codex) echo "$T_CODEX" ;; agy) echo "$T_AGY" ;; qwen) echo "$T_QWEN" ;; *) echo "$T_ACC" ;; esac; }
+focus() {  # sets $followed: the pinned agent, else the newest activity — held at least 5s (no flicker)
+  local now a best='' bt=-1 pin pinned=''
+  now=$(date +%s); pin=$(tmux show -wv @team_pin 2>/dev/null)
+  [ "${#ORDER[@]}" -gt 0 ] || { followed=""; return; }
+  # exactly one agent of this team, nothing else: `codex agy`, `*` or text typed by mistake = no pin
+  for a in "${ORDER[@]}"; do [ "$a" = "$pin" ] && pinned=$a; done
+  if [ -n "$pinned" ]; then followed=$pinned; was_pinned=1
+  else
+    # pin released (or the followed agent left the team): choose again now, not after the dwell
+    [ "${was_pinned:-0}" = 1 ] && follow_since=0; was_pinned=0
+    [ -n "$followed" ] && [ -n "${ST[$followed]:-}" ] || { followed=""; follow_since=0; }
+    if [ $((now - follow_since)) -ge 5 ]; then
+      for a in "${ORDER[@]}"; do
+        [ "${ST[$a]}" = idle ] && continue
+        [ "${ACT[$a]}" -le "$bt" ] || { best=$a; bt=${ACT[$a]}; }
+      done
+      best=${best:-${ORDER[0]}}
+      [ "$best" = "$followed" ] || { followed=$best; follow_since=$now; }
+    fi
+  fi
+  [ "$followed" = "${published:-}" ] || { tmux set -w @team_focus "$followed" 2>/dev/null; published=$followed; }
+}
+# Internal key action. Explicit window target: run-shell need not inherit the invoking pane.
+if [ "${1:-}" = --attention ]; then
+  run=${2:-}; target=${3:-}
+  [ -d "$run" ] && [ -n "$target" ] || exit 2
+  load_team 1
+  candidates=()
+  for state in failed "done" stalled; do
+    for a in "${ORDER[@]}"; do
+      [ "${ST[$a]}" = "$state" ] || continue
+      [ "$state" = stalled ] || [ "${UNSEEN[$a]}" = 1 ] || continue
+      candidates+=("$a")
+    done
+  done
+  last=$(tmux show -wqv -t "$target" @team_attention 2>/dev/null)
+  start=0
+  for i in "${!candidates[@]}"; do [ "${candidates[$i]}" != "$last" ] || start=$((i+1)); done
+  for ((i=0; i<${#candidates[@]}; i++)); do
+    a=${candidates[$(( (start+i) % ${#candidates[@]} ))]}
+    [ "${ST[$a]}" = stalled ] || [ "${UNSEEN[$a]}" = 1 ] || continue
+    tmux set -w -t "$target" @team_pin "$a"
+    tmux set -w -t "$target" @team_attention "$a"
+    exit 0
+  done
+  tmux display-message -t "$target" 'No agent needs attention'
+  exit 0
+fi
+
+# Display labels only: protocol state, roles and completion identity stay unchanged.
+state_text() {
+  case "${ST[$1]}" in
+    running) echo working;; done) [ "${UNSEEN[$1]}" = 1 ] && echo 'new answer' || echo answered;;
+    failed) [ "${UNSEEN[$1]}" = 1 ] && echo 'failed · not seen' || echo failed;;
+    *) echo "${ST[$1]}";;
+  esac
+}
+draw_list() {
+  local cols rows now focus a action_rows=0 action='' ct signature
+  cols=$(num "$(size cols)" 80); rows=$(num "$(size lines)" 10); now=$(date +%s)
+  focus=$(tmux show -wv @team_focus 2>/dev/null)
+  load_team
+  # One phase-reader per frame, never one Python process per agent in load_team.
+  while IFS=$'\t' read -r a phase; do PHASE[$a]=$phase; done < <(
+    for a in "${ORDER[@]}"; do printf '%s\t%s\t%s\t%s\n' "$a" "${ST[$a]}" "${OFF[$a]}" "${UNSEEN[$a]}"; done |
+      python3 -I "$BIN/../share/phases.py" batch "$run"
+  )
+  case "$(cat "$run/claude.status" 2>/dev/null)" in
+    waiting) action='claude needs you';; permission) action='claude approve';;
+  esac
+  [ -z "$action" ] || action_rows=2
+  if [ "${last_action_rows:--1}" != "$action_rows" ] || [ -e "$run/layout.pending" ]; then
+    if [ "$(tmux display-message -p -t "${TMUX_PANE:-}" '#{window_zoomed_flag}' 2>/dev/null)" != 1 ]; then
+      if [ ! -t 1 ] || [ ! -x "$run/layout.sh" ] || "$run/layout.sh" >/dev/null 2>&1; then
+        last_action_rows=$action_rows
+      fi
+      rows=$(num "$(size lines)" 10)
+    fi
+  fi
+  ct=$(num "$(stat -c %Y "$run/claude.status" 2>/dev/null)" "$now")
+  signature="$cols $rows $focus $action $(stat -c '%s %y' "$run/verdicts.jsonl" 2>/dev/null)"
+  for a in "${ORDER[@]}"; do
+    signature+=" $a ${ST[$a]} ${TASK[$a]} ${T0[$a]} ${T1[$a]} ${Q[$a]} ${ROLE[$a]} ${MODEL[$a]} ${UNSEEN[$a]} ${PHASE[$a]:-analyzing}"
+    case "${ST[$a]}" in running|stalled) signature+=" $now";; esac
+  done
+  [ -z "$action" ] || signature+=" $now $ct"
+  [ "$signature" != "${list_signature:-}" ] || return 0
+  if {
+    for a in "${ORDER[@]}"; do
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$a" "${ST[$a]}" "${TASK[$a]}" "${T0[$a]}" "${T1[$a]}" "${Q[$a]}" "${ROLE[$a]}" "${MODEL[$a]}" "${UNSEEN[$a]}" "${PHASE[$a]:-analyzing}"
+    done
+  } | python3 -I "$BIN/../share/team-render.py" "$run" "$cols" "$rows" "$now" "$focus" "$action" "$ct" "$RUN" "$ATT" "$OK" "$BAD" "$HINT" "$NC" 2>/dev/null; then
+    list_signature=$signature
+  else
+    printf '\033[H%s%.*s%s\033[K\033[J' "$BAD" "$cols" 'TEAM render failed; retrying' "$NC"
+  fi
+  local active=0 att=0 lbl
+  for a in "${ORDER[@]}"; do
+    case "${ST[$a]}" in running) active=$((active+1));; failed|stalled) att=$((att+1));; esac
+  done
+  lbl="TEAM · ${#ORDER[@]} · $active working"; [ "$att" -eq 0 ] || lbl+=" · $att need attention"
+  setopt @label "$lbl"
+}
+
+if [ "${1:-}" = "--bar" ]; then
+  # The status-right of the team session, styles included: ai-pane --bar <run> [width] [status-left width].
+  # Never cut: who needs the user (failed / stalled agents, claude waiting) — status-left keeps the wordmark.
+  # The rest yields from its tail when the window is narrow: DROP lists what goes first.
+  run="${2:-}"; [ -d "$run" ] || exit 0
+  width=$(num "${3:-}" 209); left=$(num "${4:-}" 0); room=$(( width - left ))
+  load_team 1
+  att=""; attp=""; attc=""; attcp=""; running=0; queued=0; total=0; ver=0; unseen=0
+  for a in "${ORDER[@]}"; do
+    case "${ST[$a]}" in
+      failed)  att+="#[fg=$T_BAD]$a ✗ failed#[fg=$T_MUTED] · "; attp+="$a ✗ failed · "
+               attc+="#[fg=$T_BAD]$a ✗#[fg=$T_MUTED] · "; attcp+="$a ✗ · " ;;
+      stalled) att+="#[fg=$T_ATT]$a ! stalled#[fg=$T_MUTED] · "; attp+="$a ! stalled · "
+               attc+="#[fg=$T_ATT]$a !#[fg=$T_MUTED] · "; attcp+="$a ! · " ;;
+      running) running=$((running+1)) ;;
+    esac
+    unseen=$(( unseen + UNSEEN[$a] ))
+    queued=$(( queued + Q[$a] )); total=$(( total + $(tasks_done "$run/$a.tasks") ))
+  done
+  case "$(cat "$run/claude.status" 2>/dev/null)" in
+    waiting) cl="claude ?"; cc=$T_ATT ;; permission) cl="claude !"; cc=$T_ATT ;;
+    failed) cl="claude ✗"; cc=$T_BAD ;; *) cl="claude ●"; cc=$T_MUTED ;;
+  esac
+  [ -f "$run/verdicts.jsonl" ] && ver=$(count_verdicts "$run")
+  started=$(num "$(stat -c %Y "$run/team.env" 2>/dev/null)" "$(date +%s)")
+  read -r pd pt < <(plan_rows "$run/plan.md" | awk -F'\t' '{t++; if ($1 == "x") d++} END {print d+0, t+0}')
+  declare -A I=([run]="$running working" [min]="$(( ($(date +%s) - started) / 60 )) min"
+                [task]="$(plural "$total" task tasks)" [ver]="$(plural "$ver" verdict verdicts)"
+                [kd]="d detach" [ke]="e shell" [kg]="g git" [ko]="o pane" [ky]="y pin" [kb]="b brief" [kt]="t focus" [ku]="u attention")
+  [ "$queued" -gt 0 ] && I[q]="$queued queued"
+  [ "${pt:-0}" -gt 0 ] && I[plan]="plan $pd/$pt"
+  [ "$unseen" -gt 0 ] && I[unseen]="$(plural "$unseen" unseen unseen)"
+  INFO=(unseen run q plan task ver min); KEYS=(ky kb kt ku ko kg ke kd)
+  DROP=(min ver kd ke kg task plan ko q run ku ky kb kt unseen)
+  render() {  # 1 = plain text (to measure), else with tmux styles
+    local k o="" ks="" p=$1
+    for k in "${INFO[@]}"; do [ -n "${I[$k]:-}" ] && o+=" · ${I[$k]}"; done
+    for k in "${KEYS[@]}"; do [ -n "${I[$k]:-}" ] && ks+="${ks:+ · }${I[$k]}"; done
+    ks=${ks:+prefix $ks}   # "prefix y focus · o pane · g git …": the prefix once
+    if [ "$p" = 1 ]; then printf '%s%s%s ' "$attp" "$cl" "$o"; [ -z "$ks" ] || printf '│ %s ' "$ks"
+    else
+      printf '#[fg=%s]%s#[fg=%s]%s#[fg=%s]%s ' "$T_MUTED" "$att" "$cc" "$cl" "$T_MUTED" "$o"
+      [ -z "$ks" ] || printf '#[fg=%s]│#[fg=%s] %s ' "$T_RULE" "$T_HINT" "$ks"
+    fi
+  }
+  # characters, not bytes, whatever the locale tmux runs the job with: UTF-8 continuation bytes don't count
+  fits() { [ "$(render 1 | LC_ALL=C tr -d '\200-\277' | wc -c)" -le "$room" ]; }
+  for k in "${DROP[@]}"; do fits && break; unset "I[$k]"; done
+  fits || { att=$attc; attp=$attcp; }   # still too long: the short form of who needs the user, never less
+  render 0
+  exit 0
+fi
+
+detail=0; roster=0
+case "${1:-}" in --detail) detail=1; shift;; --roster) roster=1; shift;; esac
+run="${1:-}"; agent="${2:-codex}"; color="${3:-$T_MUTED}"
+[ -d "$run" ] && [ -n "$agent" ] || { echo "usage: ai-pane <run_dir> <agent> [#hex]" >&2; exit 2; }
+# an argument that is not #RRGGBB: the panel keeps its job and the footer falls back to muted (codex, review 0.26.0:
+# `ansi` fails inside the substitution and ACC was left empty without a word)
+[[ "$color" =~ ^#[[:xdigit:]]{6}$ ]] || color="$T_MUTED"
+ACC=$(ansi "$color")
+
+render_md() {  # <file> <width>: word-wrapped markdown, links shown as their text, colour via batcat
+  cat "$1" 2>/dev/null | clean | sed -E 's/\[([^]]+)\]\([^)]+\)/\1/g; s/\*\*//g' | fold -s -w "$2" |
+    if command -v batcat >/dev/null; then
+      batcat -l md --style=plain --color=always --paging=never --wrap=never
+    else cat; fi
+}
+
+# codex logs every tool call as "exec\n<command>\n succeeded|failed …": one line per call.
+# Other agents: the last plain lines of this task's log, never the whole flood.
+activity() {  # <log> <offset> <width>
+  tail -c +"$(( $2 + 1 ))" "$1" 2>/dev/null | header_off | clean | awk -v w="$3" -v ok="$OK" -v bad="$BAD" -v m="$MUTED" -v nc="$NC" '
+    /^exec$/ { getline cmd; sub(/^\/bin\/bash -lc /, "", cmd)
+               # "<quoted command> in <cwd>": cut at the LAST closing quote + " in /", so a cwd with spaces
+               # (or " in /" inside the command) no longer leaves half of the path in the text
+               q = substr(cmd, 1, 1)
+               if (q == "\"" || q == "'\''") {
+                 s = q " in /"; e = 0; while ((j = index(substr(cmd, e + 1), s)) > 0) e += j
+                 cmd = (e > 0) ? substr(cmd, 2, e - 2) : substr(cmd, 2, length(cmd) - 2)
+               } else sub(/ in \/[^ ]*$/, "", cmd)
+               last = cmd; next }
+    /^ (succeeded|exited 0)/ && last != "" { print ok "✓" nc " " substr(last, 1, w-2); last=""; n++; next }
+    /^ (failed|exited [1-9])/ && last != "" { print bad "✗" nc " " substr(last, 1, w-2); last=""; n++; next }
+    { plain[++p] = $0 }
+    END { if (n == 0) for (i = (p > 12 ? p - 11 : 1); i <= p; i++) if (plain[i] != "") print m substr(plain[i], 1, w) nc }'
+}
+
+draw() {
+  local cols rows w st n=0 t0="" off=0 now el conf part resp left body act
+  cols=$(num "$(size cols)" 80); rows=$(num "$(size lines)" 10); w=$(( cols - 4 )); [ "$w" -lt 3 ] && w=3   # fold/cut die on width <= 0
+  # a negative count turns `head -n` / `tail -n` into "all but the last N": no limit at all in a short pane
+  body=$(( rows - 2 )); [ "$body" -lt 1 ] && body=1
+  act=$(( rows - 9 )); [ "$act" -lt 1 ] && act=1
+  st=$(cat "$run/$agent.status" 2>/dev/null); [ -n "$st" ] || st=idle   # empty: being written
+  [ -s "$run/$agent.cur" ] && IFS=$'\t' read -r n t0 off < "$run/$agent.cur"
+  n=$(num "$n" 0); off=$(num "$off" 0)   # a .cur read half-written
+  # t0 empty (no .cur yet): the task started "now" — with t0=0 the pane showed the epoch as a duration
+  now=$(date +%s); [[ "$t0" =~ ^[0-9]+$ ]] || t0=$now; el=$(dur $(( now - t0 )))
+  conf=$(count_verdicts "$run" "$agent" confirmed); part=$(count_verdicts "$run" "$agent" partial)
+  resp=$(count_verdicts "$run" "$agent" rejected)
+  {
+    printf '\n'
+    case "$st" in
+      running) printf '%s%s%s● working%s  %stask #%s · %s%s\n' "$PAD" "$RUN" "$B" "$NC" "$TXT" "$n" "$el" "$NC" ;;
+      stalled) printf '%s%s! stalled%s  %stask #%s · %s%s\n' "$PAD" "$ATT" "$NC" "$TXT" "$n" "$el" "$NC" ;;
+      done)    printf '%s%s%s✓ answered%s  %stask #%s · %s%s\n' "$PAD" "$OK" "$B" "$NC" "$TXT" "$n" \
+                 "$(dur $(( $(stat -c %Y "$run/$agent.status") - t0 )))" "$NC" ;;
+      failed)  printf '%s%s%s✗ failed%s  %stask #%s · %s%s\n' "$PAD" "$BAD" "$B" "$NC" "$TXT" "$n" \
+                 "$(grep -oE "TASK #$n (failed|esuat) \([^)]*\)" "$run/$agent.log" | tail -1 | sed -E 's/.*(failed|esuat) \(//; s/\)$//')" "$NC" ;;
+      *)       printf '%s%s○ waiting for first task%s\n' "$PAD" "$MUTED" "$NC" ;;
+    esac
+    printf '\n'
+    if [ "$st" = idle ]; then
+      printf '%s%sclaude assigns tasks with ai-task; activity appears here.%s\n' "$PAD" "$MUTED" "$NC"
+    else
+      [ -s "$run/$agent.prompt" ] && tr '\n' ' ' < "$run/$agent.prompt" | fold -s -w "$(( w - 2 ))" \
+        | awk 'NR <= 2 { l[NR] = $0 } END { if (NR > 2) l[2] = l[2] "…"; for (i = 1; i <= 2 && i <= NR; i++) print l[i] }' \
+        | sed "s/^/$PAD$MUTED/; s/\$/$NC/"
+      printf '\n'
+      case "$st" in
+        done)    render_md "$run/$agent.last.md" "$w" | sed "s/^/$PAD/" ;;
+        failed)  tail -c +"$(( ${off:-0} + 1 ))" "$run/$agent.log" | grep -v -e 'verdict task #' -e '^. TASK #' -e '^$' \
+                   | tail -n 8 | cut -c1-"$w" | sed "s/^/$PAD$MUTED/; s/\$/$NC/" ;;
+        running|stalled) activity "$run/$agent.log" "${off:-0}" "$w" | tail -n "$act" | sed "s/^/$PAD/" ;;
+      esac
+    fi
+  } | head -n "$body" | sed "s/\$/\x1b[K/"
+  printf '\033[J'
+  # footer pinned to the last row: verdicts on this agent's claims + the way to more room
+  left=""; [ $(( conf + part + resp )) -gt 0 ] && left=$(printf '✓ %s  ~ %s  ✗ %s checked   ' "$conf" "$part" "$resp")
+  printf '\033[%s;1H%s%s%s%s%sprefix z zoom%s\033[K' "$rows" "$PAD" "$ACC" "$left" "$NC" "$HINT" "$NC"
+}
+
+draw_detail() {  # the followed agent: border label + colour, 1-2 lines of the task, state + reason, its work, footer
+  local cols rows w now a=$agent st n d lbl body pl keep r conf part resp left foot why counts phase_line
+  local lines=() phase_lines=()
+  cols=$(num "$(size cols)" 80); rows=$(num "$(size lines)" 10); now=$(date +%s); w=$(( cols - 4 )); [ "$w" -ge 3 ] || w=3
+  st=${ST[$a]}; n=$(v "${TASK[$a]}")
+  case "$st" in done|failed) d=$(dur $(( T1[$a] - T0[$a] ))) ;; running|stalled) d=$(dur $(( now - T0[$a] ))) ;; *) d="" ;; esac
+  # AGENT · task #N · specialty · model · duration — only the parts that exist (no "task #0 · -")
+  lbl="DETAIL · $a"
+  [ -n "$n" ] && [ "$st" != idle ] && [ "$st" != queued ] && lbl+=" · task #$n"
+  lbl+=" · $(state_text "$a")"
+  lbl+=" · ${ROLE[$a]//#/}"; [ "${MODEL[$a]}" = - ] || lbl+=" · ${MODEL[$a]//#/}"; [ -z "$d" ] || lbl+=" · $d"
+  setopt @label "$lbl"; setopt @st ""; setopt @color "$(agent_color "$a")"
+  body=$(( rows - 1 )); [ "$body" -ge 1 ] || body=1   # the last row is the footer
+  pl=2; [ "$body" -lt 10 ] && pl=1                    # a short pane keeps one line of the task, no blank
+  keep=$(( body - pl - 1 - (pl == 2 ? 1 : 0) )); [ "$keep" -ge 1 ] || keep=1
+  mapfile -t phase_lines < <(python3 -I "$BIN/../share/phases.py" frame "$run" "$a" "$st" "${OFF[$a]}" "${UNSEEN[$a]}" "$w" "$body")
+  counts=${phase_lines[0]:-}; phase_lines=("${phase_lines[@]:1}")
+  mapfile -t lines < <(
+    if [ "$st" = idle ]; then
+      printf '%s○ idle · claude assigns tasks with ai-task; activity appears here.%s\n' "$MUTED" "$NC"
+    else
+      [ "$st" != queued ] && [ -s "$run/$a.prompt" ] && tr '\n' ' ' < "$run/$a.prompt" | clean | fold -s -w "$w" \
+        | awk -v k="$pl" 'NR <= k { l[NR] = $0 } END { if (NR > k) l[k] = l[k] "…"; for (i = 1; i <= k && i <= NR; i++) print l[i] }' \
+        | sed "s/^/$MUTED/; s/\$/$NC/"
+      [ "$pl" = 2 ] && echo
+      case "$st" in
+        running) printf '%s● working%s%s%s\n' "$RUN" "$MUTED" "$( [ "${Q[$a]}" -gt 0 ] && echo " · +${Q[$a]} queued")" "$NC" ;;
+        stalled) printf '%s%s%s\n' "$ATT" "$(cut_to "! no activity for $(dur $(( now - ACT[$a] ))) · task continues" "$w")" "$NC" ;;
+        failed)  why=$(grep -aoE "TASK #${TASK[$a]} (failed|esuat) \([^)]*\)" "$run/$a.log" 2>/dev/null | tail -1 | sed -E 's/.*(failed|esuat) \(//; s/\)$//' | clean)
+                 printf '%s%s%s\n' "$BAD" "$(cut_to "✗ failed · ${why:-see log}" "$w")" "$NC" ;;
+        done) printf '%s✓ answered%s\n' "$OK" "$NC" ;;
+      esac
+      keep=$(( keep - ${#phase_lines[@]} )); [ "$keep" -ge 1 ] || keep=1
+      for phase_line in "${phase_lines[@]}"; do cut_to "$phase_line" "$w"; printf '\n'; done
+      case "$st" in
+        running) activity "$run/$a.log" "${OFF[$a]}" "$w" | tail -n "$(( keep - 1 ))" ;;
+        stalled) activity "$run/$a.log" "${OFF[$a]}" "$w" | tail -n $(( keep - 1 )) ;;
+        done)    render_md "$run/$a.last.md" "$w" ;;
+        failed)  tail -c +"$(( OFF[$a] + 1 ))" "$run/$a.log" 2>/dev/null | header_off | clean \
+                   | grep -v -e 'verdict task #' -e '^. TASK #' -e '^$' | tail -n $(( keep - 1 )) | cut -c1-"$w" \
+                   | sed "s/^/$MUTED/; s/\$/$NC/" ;;
+        queued)  printf '%s… %s queued · starts when agent is free%s\n' "$MUTED" "$(plural "${Q[$a]}" task tasks)" "$NC" ;;
+      esac
+    fi)
+  if [ "${#lines[@]}" -gt "$body" ]; then
+    lines[body-1]="${NC}${HINT}$(cut_to "… +$(( ${#lines[@]} - body + 1 )) more lines" "$w")${NC}"
+  fi
+  for (( r = 1; r <= body; r++ )); do printf '\033[%d;1H  %s\033[K' "$r" "${lines[r-1]:-}"; done
+  # footer pinned to the last row, never wrapped: verdicts on this agent's claims + the way to more room
+  conf=$(count_verdicts "$run" "$a" confirmed); part=$(count_verdicts "$run" "$a" partial); resp=$(count_verdicts "$run" "$a" rejected)
+  left=""; [ $(( conf + part + resp )) -gt 0 ] && left="✓ $conf  ~ $part  ✗ $resp checked   "
+  foot="prefix z zoom"
+  [ $(( ${#left} + ${#foot} )) -le "$w" ] || left=""
+  if [ -n "$counts" ] && [ $(( ${#left} + ${#counts} + ${#foot} + 3 )) -le "$w" ]; then left+="$counts   "; fi
+  [ $(( ${#left} + ${#foot} + 15 )) -gt "$w" ] || foot+=" · prefix y pin"
+  [ "$rows" -gt 1 ] && printf '\033[%d;1H  %s%s%s%s%s%s\033[K' "$rows" "$(ansi "$(agent_color "$a")")" "$left" "$NC" "$HINT" "$(cut_to "$foot" "$(( w - ${#left} ))")" "$NC"
+  printf '\033[J'
+  # A completion is acknowledged only after this snapshot was drawn on DETAIL's terminal.
+  if [ -t 1 ] && [ "$visible" = 1 ] && [ "${UNSEEN[$a]}" = 1 ] && [[ "${END[$a]}" =~ ^[0-9]+[.][0-9]{9}$ ]]; then
+    local seen_tmp
+    seen_tmp=$(mktemp "$run/.seen.XXXXXX") && {
+      printf '%s\n' "${END[$a]}" > "$seen_tmp" && mv -f -- "$seen_tmp" "$run/$a.${TASK[$a]}.seen"
+    }
+  fi
+}
+
+trap 'printf "\033[?25h"' EXIT
+printf '\033[?25l'    # no blinking cursor in a read-only panel
+sig=""; followed=""; follow_since=0
+trap 'sig=""' WINCH   # force a redraw at the new size
+while :; do
+  if [ "$roster" = 1 ]; then draw_list; sleep 1 & wait $!; continue; fi
+  if [ "$detail" = 1 ]; then
+    visibility=$(tmux display-message -p -t "${TMUX_PANE:-}" '#{session_attached} #{window_active} #{window_zoomed_flag} #{pane_active}' 2>/dev/null)
+    visible=0
+    read -r attached active zoomed pane_active <<< "$visibility"
+    if [[ "$attached" =~ ^[0-9]+$ ]] && [ "$attached" -gt 0 ] && [ "$active" = 1 ] && { [ "$zoomed" = 0 ] || [ "$pane_active" = 1 ]; }; then visible=1; fi
+    load_team; focus; agent=$followed
+    if [ -z "$agent" ]; then   # team.env empty or unreadable: nothing to follow, nothing to index
+      [ "$sig" = none ] || { printf '\033[H\033[J  %s○ no team in %s%s' "$MUTED" "$run/team.env" "$NC"; sig=none; }
+      sleep 1 & wait $!; continue
+    fi
+  fi
+  # redraw only when something changed (or every second while running: the clock moves)
+  new="$agent $(stat -c '%s %y' "$run/$agent.status" "$run/$agent.log" "$run/$agent.cur" "$run/$agent.phases" "$run/verdicts.jsonl" 2>/dev/null | tr '\n' ' ')$(size cols)x$(size lines)"
+  [ "$detail" = 1 ] && new+=" ${ST[$agent]} ${Q[$agent]} ${ROLE[$agent]} ${MODEL[$agent]} ${END[$agent]} ${UNSEEN[$agent]} $visible"
+  case "$(cat "$run/$agent.status" 2>/dev/null)" in running|stalled) new+=" $(date +%s)" ;; esac
+  if [ "$new" != "$sig" ]; then printf '\033[H'; if [ "$detail" = 1 ]; then draw_detail; else draw; fi; sig="$new"; fi
+  sleep 1 & wait $!
+done

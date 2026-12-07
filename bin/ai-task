@@ -1,0 +1,779 @@
+#!/bin/bash
+# ai-task — dispatch one task to a worker agent inside an `ai-team` run.
+# Called by the orchestrator (claude). Runs the worker headless, streams its
+# output into $AI_RUN/<agent>.log (the tmux pane tails it, so the user sees it live),
+# and prints the worker's final answer on stdout for the orchestrator to read.
+#
+# Usage: ai-task [--continue] [--role <role>] [--model haiku|sonnet|opus] <agent> "<prompt>"
+#   --role      the role the orchestrator chose for an agent started as `auto`: a role from share/roles
+#               (its slug — review, research, second-opinion, verification — or its full label) brings that
+#               role's instructions; any other text is a custom role. Kept in $AI_RUN/<agent>.role for the
+#               agent's next tasks and shown in TEAM / DETAIL. Without it an `auto` agent was told
+#               "Your role on the team: auto" and the role files were never used (0.25.4).
+#   --continue  follow-up in the agent's PREVIOUS session (codex exec resume <id> / agy --conversation <id> /
+#               qwen --resume <id>): no cold start, the agent keeps what it already read. The id is saved
+#               per agent in $AI_RUN/<agent>.session after every successful task (idea borrowed from
+#               Herdr's persistent helpers, 2026-11-01; default stays one fresh process per task).
+# Env:   AI_RUN (run dir, set by ai-team), AI_PROJECT (project dir; default cwd)
+#
+# Default: CLI/OS restrictions where supported; AI_SANDBOX=0 enables free mode.
+# --write: workers write in an isolated Git worktree; ai-task saves patch + commit and removes the worktree.
+# The orchestrator coordinates, requests independent review, then integrates approved patches.
+
+if [ "${1:-}" = --help ]; then echo 'Usage: ai-task [--write] [--bg] [--continue] [--role ROLE] [--model MODEL] AGENT PROMPT'; exit 0; fi
+set -uo pipefail
+# shellcheck source=../share/config.sh
+. "$(dirname "$(readlink -f "$0")")/../share/config.sh" || exit 2
+ai_load_config || exit 2
+
+# shellcheck source=../share/agents.sh
+. "$(dirname "$(readlink -f "$0")")/../share/agents.sh" || exit 2
+
+
+usage='usage: ai-task [--write] [--bg] [--continue] [--role <role>] [--model haiku|sonnet|opus] <agent> "<prompt>"'
+if [ "$AI_SANDBOX_SOURCE" = default ] && [ -f "${AI_RUN:-}/team.env" ] && grep -q '^AI_SANDBOX=' "$AI_RUN/team.env"; then
+  AI_SANDBOX=$(sed -n 's/^AI_SANDBOX=//p' "$AI_RUN/team.env" | head -1)
+fi
+sandbox="${AI_SANDBOX-1}"
+case "$sandbox" in 0|1) ;; *) echo "ai-task: AI_SANDBOX must be 0 or 1" >&2; exit 2 ;; esac
+cont=0; newrole=""; bg=0; write=0; model=""
+while :; do case "${1:-}" in
+  --model) model="${2:-}"; [ -n "$model" ] || { echo '--model: haiku|sonnet|opus' >&2; exit 2; }; shift 2 ;;
+  --write) write=1; shift ;;
+  --bg) bg=1; shift ;;
+  --continue) cont=1; shift ;;
+  --role) [ -n "${2:-}" ] || { echo "$usage" >&2; exit 2; }
+          newrole="${2//$'\n'/ }"; shift 2 ;;   # one line: it lands in a file read line by line
+  *) break ;;
+esac; done
+agent="${1:-}"; prompt="${2:-}"
+if [ "$agent" = qwen ] && [ -z "${QWEN_LOCAL_URL:-}" ]; then echo "Qwen not configured; set [qwen] url" >&2; exit 2; fi
+[ -n "$agent" ] && [ -n "$prompt" ] || { echo "$usage" >&2; exit 2; }
+# an unquoted prompt arrives as several arguments: only the first word used to be sent, without a word (0.25.4)
+[ $# -le 2 ] || { echo "ai-task: task must be ONE quoted argument (received $(( $# - 1 )))" >&2; exit 2; }
+[ -n "${AI_RUN:-}" ] && [ -d "$AI_RUN" ] || { echo "ai-task: AI_RUN not set — run inside 'ai-team'" >&2; exit 2; }
+
+ai_agent_valid "$agent" || { echo "unknown agent '$agent' (${AGENTS[*]})" >&2; exit 2; }
+
+if [ -e "$AI_RUN/team.env" ]; then
+  grep -q "^$agent=" "$AI_RUN/team.env" || { echo "ai-task: '$agent' is not on the team" >&2; exit 2; }
+fi
+
+if [[ "$agent" == w* ]]; then
+  case "$model" in haiku|sonnet|opus) ;; *) echo 'ai-task: --model required: haiku|sonnet|opus' >&2; exit 2 ;; esac
+elif [ -n "$model" ]; then
+  echo 'ai-task: --model is only for Claude workers' >&2; exit 2
+fi
+
+project="${AI_PROJECT:-$PWD}"
+cd "$project" || { echo "ai-task: project dir missing: $project" >&2; exit 2; }
+project="$PWD"
+export AI_PROJECT="$project"
+AI_RUN=$(realpath "$AI_RUN") || exit 2
+export AI_RUN
+if [ "$write" -eq 1 ]; then
+  [[ "$sandbox" = 0 || "$agent" = codex || "$agent" = w* ]] || {
+    echo "ai-task: --write is only for codex/Claude workers; agy/qwen lack a system sandbox" >&2; exit 2;
+  }
+  [ "$cont" -eq 0 ] || {
+    echo "ai-task: --continue with --write is not supported in this version" >&2; exit 2;
+  }
+  [ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" = true ] || {
+    echo "ai-task: --write requires a Git repository" >&2; exit 2;
+  }
+  root=$(git rev-parse --show-toplevel) || exit 2
+  case "$AI_RUN/" in "$root/"*)
+    echo "ai-task: --write requires AI_RUN outside the project" >&2; exit 2 ;;
+  esac
+fi
+workdir="$project"
+project_gitdir=""; trusted_gitdir=""; git_user_name=""; git_user_email=""; git_marker=""; git_marker_stat=""
+wt=""; patch_note=""; write_warning=""; write_finalized=0
+BIN="$(dirname "$(readlink -f "$0")")"
+log="$AI_RUN/$agent.log"
+answer="$AI_RUN/$agent.last.md"
+status="$AI_RUN/$agent.status"
+session="$AI_RUN/$agent.session"   # id of this agent's last session (codex session id / agy conversation / qwen session)
+sid=""   # --continue: read under the agent lock below, see there
+limit="${AI_TASK_TIMEOUT:-900}"   # seconds; a hung worker must not freeze the orchestrator
+# whole seconds > 0, no leading zero: `08` is an arithmetic error at the limit check below (bash drops that
+# line, the check is skipped); `0`, `0.5`, `1s` pass `timeout` but an instant rc 124 would be logged as a timeout
+[[ "$limit" =~ ^[1-9][0-9]*$ ]] || { echo "ai-task: AI_TASK_TIMEOUT='$limit' must be integer seconds > 0" >&2; exit 2; }
+stall="${AI_STALL_SECS:-90}"   # seconds without log growth before a running helper shows as stalled
+[[ "$stall" =~ ^[1-9][0-9]*$ ]] || { echo "ai-task: AI_STALL_SECS='$stall' must be integer seconds > 0" >&2; exit 2; }
+
+queue_limit="${AI_QUEUE_MAX_WAIT:-1800}"
+[[ "$queue_limit" =~ ^[1-9][0-9]*$ ]] || {
+  echo "ai-task: AI_QUEUE_MAX_WAIT='$queue_limit' must be integer seconds > 0" >&2; exit 2;
+}
+
+if [ "$bg" -eq 1 ]; then
+  args=()
+  [ -n "$model" ] && args+=(--model "$model")
+  [ "$write" -eq 1 ] && args+=(--write)
+  [ "$cont" -eq 1 ] && args+=(--continue)
+  [ -n "$newrole" ] && args+=(--role "$newrole")
+  exec python3 -I "$BIN/../share/ai-background.py" start "$agent" \
+    "$BIN/ai-task" "${args[@]}" "$agent" "$prompt"
+fi
+
+# Only supervised background tasks belong to ai-wait's queue.
+job="${AI_TASK_JOB:-}"
+if [ "${AI_TASK_BG:-0}" = 1 ]; then
+  [ -n "$job" ] || exit 1
+  if [ ! -s "$job/submitted" ]; then
+    printf '%s\n' "$(date +%s)" > "$job/submitted.tmp" &&
+      mv "$job/submitted.tmp" "$job/submitted" || exit 1
+  fi
+else
+  job=""
+fi
+task_started=0; watchpid=""
+
+render_result() {
+  local result="$1"
+  printf '=== %s · task #%s · exit %s ===\n' "$agent" "${n:-(queued)}" "$result"
+  [ -n "$patch_note" ] && printf '%s\n\n' "$patch_note"
+  [ -n "$write_warning" ] && printf '%s\n\n' "$write_warning"
+  [ -n "${git_warning:-}" ] && printf '%s\n\n' "$git_warning"
+  if [ "$task_started" -eq 1 ]; then
+    cat "$answer" 2>/dev/null || :
+  else
+    printf 'Task did not start.\n'
+    [ -n "$job" ] && [ -s "$job/errors" ] && cat "$job/errors"
+    :
+  fi
+}
+complete() {
+  local result="$1"
+  trap '' INT TERM HUP
+  # Installed before flock, including failures before the worker starts.
+  if declare -F finalize_write >/dev/null; then
+    finalize_write || { [ "$result" -eq 0 ] && result=1; }
+  fi
+  if declare -F stop_watch >/dev/null; then stop_watch; fi
+  if [ -z "$job" ]; then
+    render_result "$result"
+    exit "$result"
+  fi
+  render_result "$result" > "$job/result.tmp" &&
+    mv "$job/result.tmp" "$job/result" || {
+      echo "ai-task: cannot save response in $job" >&2
+      [ "$result" -eq 0 ] && result=1
+    }
+  [ -f "$job/result" ] || exit 1
+  printf '%s\n' "$result" > "$job/rc.tmp" &&
+    mv "$job/rc.tmp" "$job/rc" || {
+      echo "ai-task: cannot save rc in $job" >&2
+      result=1
+    }
+  exit "$result"
+}
+trap 'complete "$?"' EXIT
+
+# Reserve numbers under a short ledger lock, including requests that expire in the queue.
+# The agent lock below still covers the entire worker execution.
+ledger="$AI_RUN/$agent.tasks"
+reserve_task() {
+  local prev
+  exec 8> "$AI_RUN/$agent.tasks.lock" || return 1
+  flock 8 || return 1
+  prev=$(grep -c $'\tstart\t' "$ledger" 2>/dev/null)
+  n=$(( ${prev:-0} + 1 ))
+  printf '%s\tstart\t%s%s\n' "$n" "$(date +%H:%M:%S)" "${model:+$'\t'$model}" >> "$ledger" || return 1
+  if [ "${1:-}" = queue-timeout ]; then
+    printf '%s\tfailed\t%s\tqueue-timeout\n' "$n" "$(date +%H:%M:%S)" >> "$ledger" || return 1
+  fi
+  flock -u 8
+  exec 8>&-
+}
+
+# One task per agent at a time: a second call for the same agent waits here
+# (shared log/answer/counter). Different agents still run in parallel.
+# A signal while queued must still leave a footer: trap first, and wait on flock in the
+# background (bash defers traps until a foreground child exits).
+# shellcheck disable=SC2329  # invoked from the trap
+queued_abort() {
+  [ -n "${fpid:-}" ] && kill "$fpid" 2>/dev/null
+  printf '\n✗ queued task cancelled · %s\n' "$(date +%H:%M:%S)" >> "$log"; exit 130
+}
+trap queued_abort INT TERM HUP
+exec 9> "$AI_RUN/$agent.lock"
+if ! flock -n 9; then
+  printf '\n… new task queued (agent is busy) · %s\n' "$(date +%H:%M:%S)" >> "$log"
+  flock -w "$queue_limit" -E 75 9 & fpid=$!
+  wait "$fpid"; queue_rc=$?
+  if [ "$queue_rc" -ne 0 ]; then
+    [ "$queue_rc" -eq 75 ] || exit "$queue_rc"
+    reserve_task queue-timeout || exit 1
+    printf 'ai-task: queue-timeout: %s busy after %ss\n' "$agent" "$queue_limit" | tee -a "$log" >&2
+    exit 75
+  fi
+  fpid=""
+fi
+# --continue reads the session id only now, under the lock: the task still running for this agent may be
+# the one that creates or replaces it (read before the lock = stale id, or "no session" while #1 still runs)
+if [ "$cont" -eq 1 ]; then
+  [ -s "$session" ] && sid=$(tr -d '\n' < "$session")
+  [ -n "$sid" ] || { echo "ai-task: $agent has no session to continue (the first task creates it)" >&2; exit 2; }
+fi
+
+# Task ledger: written ONLY here, one TSV line per start and per outcome. Counters
+# (task number, ai-verdict, ai-stats) read this, never the log — the log also holds
+# free text (prompts, agent output, claims) that can mimic any marker.
+# role: --role now > the role a previous --role left for this agent > team.env (the user's pick, or `auto`).
+# Read and written under the agent lock, in a file of the agent's own: team.env is shared by all agents.
+role=$(grep "^$agent=" "$AI_RUN/team.env" 2>/dev/null | cut -d= -f2-)
+[ -s "$AI_RUN/$agent.role" ] && role=$(head -1 "$AI_RUN/$agent.role")
+rm -f "$answer"   # never serve the previous task's answer
+
+# a role from share/roles/NN-<slug>.md (first line = label) brings its own instructions; `auto` or a custom
+# role has none. --role names it by slug or by label. A continuation keeps the role of the session, so no
+# preamble again.
+role=$(ai_role_alias "$role")
+newrole=$(ai_role_alias "$newrole")
+rolebody=""; rf=""
+mapfile -d '' -t ROLE_FILES < <(ai_role_files)
+if [ -n "$newrole" ]; then
+  for f in "${ROLE_FILES[@]}"; do
+    [ -f "$f" ] || continue
+    slug=$(basename -- "$f" .md); slug="${slug#[0-9][0-9]-}"; label=$(head -1 "$f")
+    if [ "$newrole" = "$slug" ] || [ "$newrole" = "$label" ] || [ "$newrole" = "${label%% —*}" ]; then newrole="$label"; break; fi
+  done
+  role="$newrole"
+  printf '%s\n' "$role" > "$AI_RUN/$agent.role"
+fi
+if [ -n "$role" ]; then
+  for f in "${ROLE_FILES[@]}"; do
+    slug=$(basename -- "$f" .md); slug="${slug#[0-9][0-9]-}"; label=$(head -1 "$f")
+    if [ "$role" = "$slug" ] || [ "$role" = "$label" ] || [ "$role" = "${label%% —*}" ]; then role="$label"; rf=$f; break; fi
+  done
+fi
+[ -n "$rf" ] && rolebody="$(tail -n +3 "$rf")"
+if [ "$cont" -eq 1 ] && [ -n "$newrole" ]; then   # a new role given on a continuation must reach the agent too
+  full_prompt="Continue in the same session (read-only; do not modify files). Your role is now: $role.${rolebody:+
+$rolebody}
+Task:
+$prompt"
+elif [ "$cont" -eq 1 ]; then
+  full_prompt="Continue in the same session (same role, read-only; do not modify files). Task:
+$prompt"
+else
+  full_prompt="Your role on the team: ${role:-worker}. Work read-only in $project; do not modify files.
+Respond concisely, with file:line references where possible.${rolebody:+
+$rolebody}
+Task:
+$prompt"
+fi
+
+# Inactivity watchdog: while the task runs, a log that has not grown for $stall seconds turns the helper
+# `stalled` (status file, read by TEAM / DETAIL); growth turns it back to `running`. It never kills the task.
+watchpid=""
+stop_watch() {
+  [ -n "$watchpid" ] || return 0
+  kill -TERM "$watchpid" 2>/dev/null
+  wait "$watchpid" 2>/dev/null
+  watchpid=""
+}
+watch_log() {
+  local parent="$$"
+  local size="$off" current last="$SECONDS" state=running next nap=""
+  # Interrupt the sleep too; never leave a watcher child or an inherited lock.
+  trap 'if [ -n "$nap" ]; then kill "$nap" 2>/dev/null; wait "$nap" 2>/dev/null || true; fi; exit 0' TERM INT HUP
+  while :; do
+    sleep 0.2 & nap=$!
+    wait "$nap"; nap=""
+    if ! kill -0 "$parent" 2>/dev/null; then
+      # SIGKILL cannot run the parent's traps. The watcher retains the write
+      # paths and owns recovery before releasing the next task's lock.
+      trap '' INT TERM HUP
+      reap_marked
+      finalize_write >> "$log" 2>&1
+      printf '%s\tfailed\t%s\n' "$n" "$(date +%H:%M:%S)" >> "$ledger"
+      printf '\n✗ TASK #%s failed (%s) · %s\n' "$n" "SIGKILL" "$(date +%H:%M:%S)" >> "$log"
+      echo failed > "$status"
+      exit 0
+    fi
+    current=$(stat -c %s "$log" 2>/dev/null) || continue
+    next="$state"
+    if [ "$current" -gt "$size" ]; then
+      last="$SECONDS"; next=running
+    elif [ $(( SECONDS - last )) -ge "$stall" ]; then
+      next=stalled
+    fi
+    size="$current"
+    if [ "$next" != "$state" ]; then
+      echo "$next" > "$status"
+      state="$next"
+    fi
+  done
+}
+# complete() owns the EXIT trap and stops the watchdog before publishing the result.
+
+# Git guard: helpers are read-only by CLI flag only (agy/qwen have no OS sandbox). Compare the working
+# tree before and after; a difference is reported, never acted on — it may also be the orchestrator.
+hashes_before=""; git_before=""; head_before=""; git_guard=0; git_warning=""
+dirty_hashes() {
+  local entry path top entries hashes
+  local paths=()
+  local cmd=(git)
+  [ -z "$trusted_gitdir" ] || cmd=(safe_git)
+  top=$("${cmd[@]}" rev-parse --show-toplevel) || return 1
+  # Keep NUL-delimited status in a file: command substitution drops NULs.
+  entries=$(mktemp) || return 1
+  GIT_OPTIONAL_LOCKS=0 "${cmd[@]}" status --porcelain -z -uall > "$entries" || { rm -f "$entries"; return 1; }
+  while IFS= read -r -d '' entry; do
+    path="${entry:3}"
+    case "${entry:0:2}" in *R*|*C*) IFS= read -r -d '' entry ;; esac
+    if [ -f "$top/$path" ]; then
+      paths+=("$top/$path")
+    else
+      printf 'missing %q\n' "$path"
+    fi
+  done < "$entries"
+  rm -f "$entries"
+  if [ "${#paths[@]}" -gt 0 ]; then
+    hashes=$(python3 -I -c 'import os,sys; print("\n".join(chr(34) + "".join("\\%03o" % b for b in os.fsencode(p)) + chr(34) for p in sys.argv[1:]))' "${paths[@]}" | "${cmd[@]}" hash-object --no-filters --stdin-paths) || return 1
+    printf '%s\n' "$hashes"
+  fi
+}
+check_git() {
+  local after head_after changes hashes_after
+  [ "$git_guard" -eq 1 ] || return 0
+  git_guard=0   # once: finish can run again from the trap
+  if [ "$write" -eq 1 ]; then
+    # Worker may have changed the common config too; guard must use the same
+    # execution restrictions as finalization, with the original project's index.
+    local trusted_gitdir="$project_gitdir" wt="$project"
+    after=$(GIT_OPTIONAL_LOCKS=0 safe_git status --porcelain -uall 2>/dev/null) || return 0
+    head_after=$(safe_git rev-parse HEAD 2>/dev/null)
+  else
+    after=$(GIT_OPTIONAL_LOCKS=0 git status --porcelain -uall 2>/dev/null) || return 0
+    head_after=$(git rev-parse HEAD 2>/dev/null)
+  fi
+  hashes_after=$(dirty_hashes) || { echo "ai-task: git guard hash failed" >&2; return 1; }
+  [ "$git_before" != "$after" ] || [ "$head_before" != "$head_after" ] ||
+    [ "$hashes_before" != "$hashes_after" ] || return 0
+  changes=$(
+    {
+      [ "$head_before" = "$head_after" ] || printf 'HEAD: %s -> %s\n' "$head_before" "$head_after"
+      [ "$hashes_before" = "$hashes_after" ] || printf 'Dirty content changed (Git hash).\n'
+      comm -23 <(printf '%s\n' "$git_before" | LC_ALL=C sort) \
+        <(printf '%s\n' "$after" | LC_ALL=C sort) | sed '/^$/d; s/^/- /'
+      comm -13 <(printf '%s\n' "$git_before" | LC_ALL=C sort) \
+        <(printf '%s\n' "$after" | LC_ALL=C sort) | sed '/^$/d; s/^/+ /'
+    } | head -n 20
+  )
+  git_warning=$(printf 'WARNING: working tree changed during the task\n%s\nNote: the orchestrator or another parallel task may have changed it.' "$changes")
+  printf '\n%s\n' "$git_warning" >> "$log"
+}
+
+# Never discover repository identity through worker-controlled .git after execution.
+safe_git() {
+  local key name
+  local opts=(-c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.pager=cat
+    -c core.attributesFile=/dev/null -c diff.external= -c commit.gpgSign=false)
+  [ -z "$git_user_name" ] || opts+=(-c "user.name=$git_user_name")
+  [ -z "$git_user_email" ] || opts+=(-c "user.email=$git_user_email")
+  # Drivers configured locally or through includes can execute during add. Neutralize
+  # every configured driver; an attribute naming an unconfigured driver is inert.
+  while IFS= read -r -d '' key; do
+    name="${key#filter.}"; name="${name%.*}"
+    opts+=(-c "filter.$name.clean=" -c "filter.$name.smudge=" -c "filter.$name.process=" -c "filter.$name.required=false")
+  done < <(git --git-dir="$trusted_gitdir" config --null --name-only --get-regexp '^filter\..*\.(clean|smudge|process|required)$' 2>/dev/null)
+  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_ATTR_NOSYSTEM=1 \
+    git --git-dir="$trusted_gitdir" --work-tree="$wt" "${opts[@]}" "$@"
+}
+
+finalize_write() {
+  [ -n "$wt" ] && [ "$write_finalized" -eq 0 ] || return 0
+  write_finalized=1
+  # Worker is stopped before this function. Do not interrupt patch/commit/cleanup.
+  trap '' INT TERM HUP
+  local ok=0 stat diff_rc subject
+  patch_note="PATCH: no changes"
+  local marker_changed=0
+  if [ -L "$wt/.git" ] || [ ! -f "$wt/.git" ] ||
+     [ "$(stat -c '%d:%i:%s:%y:%z' "$wt/.git" 2>/dev/null)" != "$git_marker_stat" ] ||
+     [ "$(cat "$wt/.git" 2>/dev/null)" != "$git_marker" ]; then
+    marker_changed=1
+    write_warning="${write_warning:+$write_warning
+}WARNING: worktree .git modified"
+  fi
+  if safe_git add -A &&
+     safe_git diff --no-ext-diff --no-textconv --cached --binary HEAD > "$patch.tmp" &&
+     { if [ -s "$patch" ] && [ ! -s "$patch.tmp" ]; then
+         rm -f "$patch.tmp"
+       else
+         mv "$patch.tmp" "$patch"
+       fi; }; then
+    safe_git diff --no-ext-diff --no-textconv --cached --quiet HEAD
+    diff_rc=$?
+    if [ "$diff_rc" -eq 1 ]; then
+      stat=$(safe_git diff --no-ext-diff --no-textconv --cached --shortstat HEAD) || ok=1
+      patch_note="PATCH: $patch · branch $branch · $stat"
+      subject="ai-task $agent #$n: ${prompt%%$'\n'*}"
+      safe_git commit --no-verify -m "${subject:0:72}" >> "$log" 2>&1 || ok=1
+    elif [ "$diff_rc" -ne 0 ]; then
+      ok=1
+    fi
+    # Patch is safely on disk, including partial changes after timeout/signals.
+    # A replaced marker is evidence; retain it, never follow it during cleanup.
+    if [ "$marker_changed" -eq 0 ]; then
+      safe_git worktree remove --force "$wt" >> "$log" 2>&1 || ok=1
+    fi
+  else
+    # Preserve the only recoverable copy when staging or patch publication fails.
+    patch_note="PATCH: save failed; worktree preserved: $wt · branch $branch"
+    ok=1
+  fi
+  [ "$ok" -eq 0 ] || {
+    patch_note="$patch_note
+WARNING: --write finalization incomplete; check $log"
+  }
+  return "$ok"
+}
+
+finish() {  # status + ledger + log footer, also on Ctrl-C / kill; rc 1 if any write failed
+  trap '' INT TERM HUP
+  local rc="$1" worker_rc="${worker_exit:-$1}" why="$2" outcome=failed ok=0
+  local worker_output_end
+  worker_output_end=$(stat -c %s "$log" 2>/dev/null || echo "${off:-0}")
+  finalize_write || { ok=1; [ "$rc" -eq 0 ] && rc=1; }
+  if [ -n "${phase_pid:-}" ]; then
+    kill -TERM "$phase_pid" 2>/dev/null || :
+    wait "$phase_pid" 2>/dev/null || :
+    phase_pid=""
+  fi
+  stop_watch
+  check_git || ok=1
+  [ "$rc" -eq 0 ] && outcome="done"
+  [[ "$why" == timeout* ]] && outcome=timeout
+  [ "$rc" -eq 130 ] && outcome=interrupted
+  # Only failed worker output, after the prompt and before guard/finalization messages.
+  if [ "$worker_rc" -ne 0 ] && [ "$outcome" = failed ] && [ -n "${worker_output_end:-}" ] &&
+      dd if="$log" skip="$off" count="$((worker_output_end - off))" iflag=skip_bytes,count_bytes status=none |
+        tail -n 25 |
+        grep -Ei '(http[/ ]*|status[: ]+|code[": ]+)429([^0-9]|$)|429[ ]+too many requests|resource_exhausted|insufficient_quota|(individual[ ]+)?quota[ ]+(reached|exceeded)|rate[ _-]+limit[ _-]*(exceeded|reached|error)|usage[ _-]+limit' >/dev/null; then
+    outcome=quota
+  fi
+  printf '%s\t%s\t%s\n' "$n" "$outcome" "$(date +%H:%M:%S)" >> "$ledger" || ok=1
+  if [ "$rc" -eq 0 ]; then
+    echo "done" > "$status" || ok=1
+    printf '\n✓ TASK #%s response received · %s\n' "$n" "$(date +%H:%M:%S)" >> "$log" || ok=1
+  else
+    echo "failed" > "$status" || ok=1
+    printf '\n✗ TASK #%s failed (%s) · %s\n' "$n" "$why" "$(date +%H:%M:%S)" >> "$log" || ok=1
+  fi
+  return "$ok"
+}
+# Worker runs in the background + `wait`, so a signal interrupts the wait at once
+# and the trap can kill the worker tree instead of waiting for it to finish.
+# TERM first, KILL after 2s for whatever ignored it. The tree is walked by pid, not by
+# process group: `timeout` moves itself into its own group, so a group kill misses it.
+# shellcheck disable=SC2329  # invoked from the trap
+descendants() { local c; for c in $(pgrep -P "$1"); do descendants "$c"; echo "$c"; done; }
+# every process the worker started carries AI_TASK_MARK in its environment (exported in run_worker only).
+# A child that left the tree AND the process group (setsid, double fork) is found this way and no other:
+# after a timeout the worker is already gone, so there is no pid left to walk from (0.25.3).
+mark="$$-$(date +%s%N)"
+marked() {
+  # ONE grep over every environ (a grep per process took ~2s on a busy box); other users' files are unreadable
+  grep -lzxF -- "AI_TASK_MARK=$mark" /proc/[0-9]*/environ 2>/dev/null | sed 's|^/proc/||; s|/environ$||'
+  return 0
+}
+# shellcheck disable=SC2329  # invoked after a timeout and from the trap
+reap_marked() {
+  local left; left=$(marked); [ -n "$left" ] || return 0
+  # shellcheck disable=SC2086  # word-split the pid list on purpose
+  kill -TERM $left 2>/dev/null
+  local _; for _ in 1 2 3 4 5 6 7 8 9 10; do   # up to 1s for them to go, without making every timeout 1s longer
+    sleep 0.1; left=$(marked); [ -n "$left" ] || return 0
+  done
+  # shellcheck disable=SC2086
+  kill -KILL $left 2>/dev/null
+  return 0
+}
+# shellcheck disable=SC2329  # invoked from the trap
+stop_worker() {
+  [ -n "${wpid:-}" ] || return 0
+  local pids pgids own p g; pids="$(descendants "$wpid") $wpid"
+  # process groups too: a child forked inside a TERM handler keeps its parent's pgid even
+  # after the parent dies and it is reparented, where a pid walk no longer finds it
+  own="$(ps -o pgid= -p $$ | tr -d ' ')"; pgids=""
+  for p in $pids; do g="$(ps -o pgid= -p "$p" 2>/dev/null | tr -d ' ')"
+    [ -n "$g" ] && [ "$g" != "$own" ] && pgids="$pgids $g"; done
+  # shellcheck disable=SC2086  # word-split the pid list on purpose
+  kill -TERM $pids 2>/dev/null
+  sleep 2
+  # shellcheck disable=SC2086
+  kill -KILL $pids 2>/dev/null
+  for g in $pgids; do kill -KILL -- -"$g" 2>/dev/null; done
+  reap_marked
+  return 0
+}
+trap 'stop_worker; finish 130 "interrupted"; exit 130' INT TERM HUP
+
+reserve_task || { echo "ai-task: cannot write ledger $ledger" >&2; exit 1; }
+if [ -n "$job" ]; then
+  printf '%s\n' "$n" > "$job/n.tmp" && mv "$job/n.tmp" "$job/n" || exit 1
+fi
+
+[ -z "$model" ] || printf 'MODEL: %s\n' "$model" >> "$log"
+task_started=1
+if [ -n "$job" ]; then
+  printf '%s\n' "$(date +%s)" > "$job/started.tmp" &&
+    mv "$job/started.tmp" "$job/started" || exit 1
+fi
+printf '%s' "$prompt" > "$AI_RUN/$agent.prompt"
+printf '\n━━━ TASK #%s · %s%s ━━━\n%s\n\n' "$n" "$(date +%H:%M:%S)" "$([ "$cont" -eq 1 ] && echo ' · continuation')" "$prompt" >> "$log"
+# where the WORKER's output starts in the log: taken after the header + prompt, so the codex session-id
+# parser below (and ai-pane's activity view) never sees a `session id:` line quoted inside the prompt.
+# .cur (read by ai-pane): current task number, start epoch, that offset
+off=$(stat -c %s "$log" 2>/dev/null || echo 0)
+printf '%s\t%s\t%s\n' "$n" "$(date +%s)" "$off" > "$AI_RUN/$agent.cur"
+echo "running" > "$status"
+python3 -I "$BIN/../share/phases.py" watch "$AI_RUN" "$agent" "$off" "$$" "$n" "$write" 9>&- &
+phase_pid=$!
+
+# agy/qwen answer on stdout: the WHOLE pipeline runs under timeout (it signals its own
+# group, tee included), else a grandchild holding the pipe outlives the limit.
+# shellcheck disable=SC2016  # expanded by the inner bash
+PIPE='set -o pipefail; "$@" < /dev/null 2>> "$AI_PIPE_LOG" | tee "$AI_PIPE_ANS" >> "$AI_PIPE_LOG"'
+# agy prints its conversation_id only in --output-format stream-json; bin/ai-agy-stream turns the stream
+# back into text (step lines for the pane, final answer into $AI_PIPE_ANS and the log) and saves the id into $AI_PIPE_SES.
+# shellcheck disable=SC2016
+PIPE_AGY='set -o pipefail; "$@" < /dev/null 2>> "$AI_PIPE_LOG" | "$AI_PIPE_AGY_STREAM" "$AI_PIPE_ANS" "$AI_PIPE_SES" >> "$AI_PIPE_LOG"'
+# the filter writes the id into .session.new; it becomes .session only if the WHOLE pipeline ended with rc 0:
+# agy can print a SUCCESS result and still exit non-zero, and that session must not replace the last good one
+rm -f "$session.new"
+export AI_PIPE_LOG="$log" AI_PIPE_ANS="$answer" AI_PIPE_SES="$session.new" AI_PIPE_AGY_STREAM="$BIN/ai-agy-stream"
+# qwen: we choose the session id up front (--session-id) so there is nothing to parse afterwards;
+# a continuation resumes it. Needs --chat-recording, or qwen keeps no history to resume.
+qwen_sid="$sid"; [ "$agent" = qwen ] && [ -z "$sid" ] && qwen_sid=$(cat /proc/sys/kernel/random/uuid)
+claude_sid="$sid"; [[ "$agent" != w* || -n "$sid" ]] || claude_sid=$(cat /proc/sys/kernel/random/uuid)
+run_worker() {
+set +m   # monitor mode is inherited; off here so the whole worker stays in ONE group
+export AI_TASK_MARK="$mark"
+# Reset task bookkeeping before launching a worker.
+unset AI_TASK_JOB AI_TASK_BG
+local clean_env=(env -i) v
+if [ "$sandbox" -eq 1 ]; then
+  for v in HOME PATH LANG LC_ALL TERM USER LOGNAME SHELL TMPDIR; do
+    [ "${!v+x}" ] && clean_env+=("$v=${!v}")
+  done
+  clean_env+=("AI_TASK_MARK=$mark")
+  [ "$agent" != codex ] || [ -z "${CODEX_HOME:-}" ] || clean_env+=("CODEX_HOME=$CODEX_HOME")
+else
+  clean_env=(env -u CLAUDECODE -u TMUX -u TMUX_PANE)
+  for v in ${!AI_@}; do clean_env+=(-u "$v"); done
+  clean_env+=("AI_TASK_MARK=$mark")
+fi
+case "$agent" in
+  w*)
+    local cs=(--session-id "$claude_sid") mode=plan tools=Read,Glob,Grep settings
+    [ -z "$sid" ] || cs=(--resume "$sid")
+    if [ "$write" -eq 1 ]; then
+      mode=acceptEdits; tools=Read,Glob,Grep,Edit,Write,Bash
+    fi
+    if [ "$sandbox" -eq 0 ]; then
+      cd "$workdir" || return 1
+      unset AI_RUN CLAUDECODE
+      timeout -k 10 "$limit" bash -c "$PIPE" _ "${clean_env[@]}" claude -p "$full_prompt" \
+        --model "$model" --output-format text "${cs[@]}" --permission-mode bypassPermissions \
+        --append-system-prompt 'Execute only the supplied team task. Never call ai-task, ai-wait or ai-verdict. Never write outside cwd.'
+      rc=$?
+      return "$rc"
+    fi
+    # Claude 2.1.332 embedded settings schema: filesystem.denyRead + permissions.deny.
+    # allowAllUnixSockets drops the Unix-socket seccomp filter: workaround for
+    # anthropics/claude-code#43454 (nested userns apply-seccomp failure on Ubuntu).
+    settings=$(python3 -I - "$BIN/../share/sandbox-deny.txt" "$write" "$workdir" <<'PYSETTINGS'
+import json
+import os
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as source:
+    lines = source.read().splitlines()
+# Absolute paths avoid depending on unverified ** glob semantics for sockets.
+lines += [os.path.join(os.environ["AI_PROJECT"], ".env*")]
+# Deny sibling runs, without denying the current worktree under ~/.ai-runs.
+run = os.path.realpath(os.environ["AI_RUN"])
+base = os.path.expanduser("~/.ai-runs")
+if sys.argv[2] == "1" and os.path.commonpath([base, run]) == base:
+    lines = [line for line in lines if line.strip() != "~/.ai-runs"]
+    current = base
+    for part in os.path.relpath(run, base).split(os.sep):
+        lines += [os.path.join(current, entry) for entry in os.listdir(current) if entry != part]
+        current = os.path.join(current, part)
+    lines += [os.path.join(run, entry) for entry in os.listdir(run) if entry != "wt"]
+    own = os.path.realpath(sys.argv[3])
+    wt_root = os.path.join(run, "wt")
+    if os.path.isdir(wt_root):
+        lines += [os.path.join(wt_root, entry) for entry in os.listdir(wt_root)
+                  if os.path.realpath(os.path.join(wt_root, entry)) != own]
+else:
+    lines.append(base)
+lines += os.environ.get("AI_SANDBOX_DENY_EXTRA", "").splitlines()
+paths = []
+for line in lines:
+    path = line.strip().replace("{uid}", str(os.getuid()))
+    if not path or path.startswith("#"):
+        continue
+    if not path.startswith(("~/", "/")):
+        raise ValueError("sandbox deny paths must be absolute or start with ~/")
+    if any(char in path for char in "()\r\n"):
+        raise ValueError("sandbox deny path contains permission-rule delimiters")
+    if path not in paths:
+        paths.append(path)
+# Read rules also filter Grep/Glob. Deny both directory entry and descendants;
+# permission absolute paths use //, unlike filesystem.denyRead's OS paths.
+rules = []
+for path in paths:
+    pattern = path if path.startswith("~/") else "/" + path
+    rules.extend([f"Read({pattern})", f"Read({pattern.rstrip('/')}/**)"])
+settings = {"disableAllHooks": True, "permissions": {"deny": rules}}
+if sys.argv[2] == "1":
+    settings["sandbox"] = {
+        "enabled": True, "failIfUnavailable": True,
+        "autoAllowBashIfSandboxed": True, "allowUnsandboxedCommands": False,
+        "network": {"allowAllUnixSockets": True},
+        "filesystem": {"denyRead": paths},
+    }
+print(json.dumps(settings))
+PYSETTINGS
+    ) || return 1
+    cd "$workdir" || return 1
+    unset AI_RUN CLAUDECODE
+    timeout -k 10 "$limit" bash -c "$PIPE" _ "${clean_env[@]}" claude -p "$full_prompt" \
+      --model "$model" --output-format text "${cs[@]}" --permission-mode "$mode" \
+      --permission-prompts none --restricted --safe-mode --setting-sources '' \
+      --strict-mcp-config --mcp-config '{"mcpServers":{}}' --disable-slash-commands \
+      --settings "$settings" --tools "$tools" --allowedTools "$tools" \
+      --disallowedTools 'Agent,Task,NotebookEdit' --system-prompt 'Execute only the supplied team task. Never call ai-task, ai-wait or ai-verdict. Never write outside cwd.'
+    rc=$? ;;
+  codex)
+    local settings config_line codex_config=(--ignore-user-config --ignore-rules -c 'default_permissions="ai-task"' -c 'approval_policy="never"')
+    if [ "$sandbox" -eq 1 ]; then
+      settings=$(python3 -I "$BIN/../share/codex-permissions.py" "$BIN/../share/sandbox-deny.txt" "$write" "$workdir") || return 1
+      while IFS= read -r config_line; do [ -n "$config_line" ] || continue; codex_config+=(-c "$config_line"); done <<< "$settings"
+    else
+      codex_config=(--dangerously-bypass-approvals-and-sandbox)
+    fi
+    cd "$workdir" || return 1
+    if [ "$cont" -eq 1 ]; then
+      timeout -k 10 "$limit" "${clean_env[@]}" codex exec resume "$sid" "$full_prompt" --skip-git-repo-check \
+        "${codex_config[@]}" -o "$answer" < /dev/null >> "$log" 2>&1
+    else
+      timeout -k 10 "$limit" "${clean_env[@]}" codex exec --skip-git-repo-check "${codex_config[@]}" -C "$workdir" \
+        -o "$answer" "$full_prompt" < /dev/null >> "$log" 2>&1
+    fi
+    rc=$? ;;
+  agy)
+    local agy_mode=(--mode plan)
+    [ "$sandbox" -eq 1 ] || agy_mode=(--mode auto --dangerously-skip-permissions)
+    cd "$workdir" || return 1
+    local as=(); [ -n "$sid" ] && as=(--conversation "$sid")
+    timeout -k 10 "$limit" bash -c "$PIPE_AGY" _ "${clean_env[@]}" agy "${agy_mode[@]}" "${as[@]}" -p "$full_prompt" --output-format stream-json
+    rc=$? ;;
+  qwen)
+    local qwen_mode=plan
+    [ "$sandbox" -eq 1 ] || qwen_mode=yolo
+    cd "$workdir" || return 1
+    local qs=(--session-id "$qwen_sid"); [ -n "$sid" ] && qs=(--resume "$sid")
+    timeout -k 10 "$limit" bash -c "$PIPE" _ "${clean_env[@]}" \
+      "OPENAI_BASE_URL=${QWEN_LOCAL_URL:-}" OPENAI_API_KEY=local \
+      "OPENAI_MODEL=${QWEN_LOCAL_MODEL:-qwen-35b-agent}" qwen --auth-type openai --approval-mode "$qwen_mode" "${qs[@]}" --chat-recording "$full_prompt"
+    rc=$? ;;
+esac
+return "$rc"
+}
+if git rev-parse --git-dir >/dev/null 2>&1; then
+  head_before=$(git rev-parse HEAD 2>/dev/null)
+  git_before=$(GIT_OPTIONAL_LOCKS=0 git status --porcelain -uall 2>/dev/null) && git_guard=1
+  hashes_before=$(dirty_hashes) || { git_guard=0; echo "ai-task: git guard hash failed" >&2; exit 1; }
+fi
+if [ "$write" -eq 1 ]; then
+  if [ -n "$git_before" ]; then
+    write_warning="WARNING: uncommitted project changes are NOT in the worktree."
+  fi
+  # printf: basename's trailing newline would become a '-' at the end of the name
+  run_name=$(printf '%s' "$(basename "$AI_RUN")" | LC_ALL=C tr -c 'a-zA-Z0-9_-' '-')
+  branch="ai/$run_name/$agent-$n"
+  patch="$AI_RUN/patches/$agent-$n.diff"
+  mkdir -p "$AI_RUN/wt" "$AI_RUN/patches" || {
+    finish 1 "creating --write directories"; exit 1;
+  }
+  # Record the path before creation so EXIT/signal cleanup also covers setup.
+  wt="$AI_RUN/wt/$agent-$n"
+  git worktree add -b "$branch" "$wt" HEAD >> "$log" 2>&1 || {
+    wt=""; finish 1 "creating worktree"; exit 1;
+  }
+  # Validate the newly created registration against the project's common Git dir.
+  project_gitdir=$(git -C "$project" rev-parse --absolute-git-dir) || exit 1
+  common_gitdir=$(git -C "$project" rev-parse --path-format=absolute --git-common-dir) || exit 1
+  registered=0
+  while IFS= read -r -d '' field; do
+    [ "$field" != "worktree $wt" ] || registered=1
+  done < <(git -C "$project" worktree list --porcelain -z)
+  [ "$registered" -eq 1 ] || exit 1
+  for registration in "$common_gitdir"/worktrees/*/gitdir; do
+    [ -f "$registration" ] || continue
+    if [ "$(cat "$registration")" = "$wt/.git" ]; then
+      trusted_gitdir="${registration%/gitdir}"; break
+    fi
+  done
+  [ -n "$trusted_gitdir" ] || exit 1
+  git_user_name=$(git -C "$project" config --get user.name) || git_user_name=""
+  git_user_email=$(git -C "$project" config --get user.email) || git_user_email=""
+  git_marker=$(cat "$wt/.git") || exit 1
+  git_marker_stat=$(stat -c '%d:%i:%s:%y:%z' "$wt/.git") || exit 1
+  workdir="$wt"
+  full_prompt="Your role on the team: ${role:-implementation}.
+You are working in an isolated Git worktree: $wt, created from HEAD of project $project.
+Modify ONLY files in the current worktree; do not modify the main project or anything outside this worktree.
+You may modify files and run tests. Do not commit; ai-task saves the patch and creates the commit.
+Respond concisely, with file:line references where possible.${rolebody:+
+$rolebody}
+Task:
+$prompt
+
+Finish with: changes made, tests run and their results, and anything you could not verify."
+fi
+t_start=${EPOCHREALTIME/./}   # µs: a worker can itself exit 124/137 long before the limit
+watch_log & watchpid=$!
+set -m                      # own process group for the worker → one kill reaches the whole tree
+run_worker 9>&- & wpid=$!   # 9>&-: a surviving grandchild must not hold the agent lock
+set +m
+wait "$wpid"; rc=$?; worker_exit="$rc"; wpid=""
+
+why="exit $rc"
+# 124 = timeout sent TERM; 137 = it had to escalate to KILL (-k 10) — but only past the limit:
+# a worker killed at once (OOM → 137) or exiting 124 on its own is a failure, not a timeout
+past_limit=1
+[ $(( ${EPOCHREALTIME/./} - t_start )) -lt $(( limit * 1000000 )) ] && past_limit=0
+if { [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; } && [ "$past_limit" -eq 1 ]; then
+  why="timeout ${limit}s"
+fi
+# whatever the worker left behind goes now, on every outcome: after a timeout (`timeout` signals one process
+# group, a child in another session outlived it) and also after a normal exit — a detached child of a worker
+# that answered kept running, and writing, into the next task (0.25.4)
+reap_marked
+if [ "$rc" -eq 0 ] && [ ! -s "$answer" ]; then rc=1; why="empty response"; fi
+# remember the session for --continue. A NEW task that answered without an id we can read leaves NO session:
+# keeping the previous one made the next --continue resume a conversation that never saw this answer (0.25.4).
+# A continuation that prints no id keeps the one it resumed: that session did see the answer.
+if [ "$rc" -eq 0 ] && [ "$write" -eq 0 ]; then
+  case "$agent" in
+    agy)   if [ -s "$session.new" ]; then mv -f "$session.new" "$session"; elif [ "$cont" -eq 0 ]; then rm -f "$session"; fi ;;
+    codex) s=$(tail -c +"$(( off + 1 ))" "$log" | grep -m1 -oE '^session id: [0-9a-f-]{36}' | cut -d' ' -f3)
+           if [ -n "$s" ]; then printf '%s' "$s" > "$session"; elif [ "$cont" -eq 0 ]; then rm -f "$session"; fi ;;
+    w*) printf '%s' "$claude_sid" > "$session" ;;
+    qwen)  printf '%s' "$qwen_sid" > "$session" ;;
+  esac
+fi
+rm -f "$session.new"
+finish "$rc" "$why" || { echo "ai-task: could not write ledger/status in $AI_RUN" >&2; [ "$rc" -eq 0 ] && rc=1; }
+
+# complete() renders foreground directly; background archives before publishing rc.
+exit "$rc"

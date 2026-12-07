@@ -1,0 +1,118 @@
+#!/bin/bash
+# ai-verdict — the orchestrator records whether a worker's claim held up after it
+# checked the claim itself (in code, tests, docs). Feeds `ai stats`, which feeds
+# the next team's role choice. One JSON line per claim in $AI_RUN/verdicts.jsonl.
+#
+# Usage: ai-verdict <agent> <task#> <confirmed|rejected|partial> "<brief claim>" ["<verification method>"]
+
+if [ "${1:-}" = --help ]; then echo 'Usage: ai-verdict AGENT TASK VERDICT CLAIM [HOW]'; exit 0; fi
+set -uo pipefail
+# shellcheck source=../share/agents.sh
+. "$(dirname "$(readlink -f "$0")")/../share/agents.sh" || exit 2
+
+
+agent="${1:-}"; task="${2:-}"; verdict="${3:-}"; claim="${4:-}"; how="${5:-}"
+usage='usage: ai-verdict <agent> <task#> <confirmed|rejected|partial> "<claim>" ["<verification method>"]'
+[ -n "$claim" ] || { echo "$usage" >&2; exit 2; }
+[ -n "${AI_RUN:-}" ] && [ -d "$AI_RUN" ] || { echo "ai-verdict: AI_RUN not set — run inside 'ai-team'" >&2; exit 2; }
+ai_agent_valid "$agent" || { echo "unknown agent '$agent' (${AGENTS[*]})" >&2; exit 2; }
+grep -q "^$agent=" "$AI_RUN/team.env" 2>/dev/null || { echo "ai-verdict: '$agent' is not on the team" >&2; exit 2; }
+case "$verdict" in confirmat) verdict=confirmed ;; respins) verdict=rejected ;; esac
+case "$verdict" in confirmed|rejected|partial) ;; *) echo "$usage" >&2; exit 2 ;; esac
+tasks=$(grep -c $'\tstart\t' "$AI_RUN/$agent.tasks" 2>/dev/null)   # ledger from ai-task, not the log
+[[ "$task" =~ ^[0-9]+$ ]] && [ "$task" -ge 1 ] && [ "$task" -le "${tasks:-0}" ] || \
+  { echo "ai-verdict: $agent has no task #$task (has ${tasks:-0})" >&2; exit 2; }
+task=$((10#$task))   # `01` is task 1: the ledger and the log write it without the zero
+# a verdict is about an answer: a task that only has its `start` line is still running (0.25.3)
+grep -qE "^$task"$'\t''(done|failed|timeout|interrupted|intrerupt|quota)'$'\t' "$AI_RUN/$agent.tasks" 2>/dev/null || \
+  { echo "ai-verdict: $agent task #$task is still running — a verdict requires an answer" >&2; exit 2; }
+
+# one line each in the log: a newline in free text must not forge a log line
+claim="${claim//$'\n'/ }"; claim="${claim//$'\r'/ }"; how="${how//$'\n'/ }"; how="${how//$'\r'/ }"
+
+run_ts="$(basename "$AI_RUN")"; project="$(basename "$(dirname "$AI_RUN")")"
+python3 -I -c '
+import json, sys, datetime, math, os, signal, subprocess, fcntl
+sys.path.insert(0, sys.argv[9])
+from connectors import hook
+from pathlib import Path
+k = ["project", "run", "agent", "task", "verdict", "claim", "how"]
+d = dict(zip(k, sys.argv[1:8]))
+for f in ("claim", "how"):  # one JSON line per claim: every separator Python splits on (U+2028, \x85, …)
+    d[f] = " ".join(d[f].splitlines())
+d["task"] = int(d["task"])
+d["ts"] = datetime.datetime.now().isoformat(timespec="seconds")
+root = Path(sys.argv[8])
+verdicts = root / "verdicts.jsonl"
+with (root / "verdict.lock").open("a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    if verdicts.exists():
+        for line in verdicts.read_text(errors="replace").split("\n"):
+            try:
+                previous = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(previous, dict):
+                previous["verdict"] = {"confirmat": "confirmed", "respins": "rejected"}.get(str(previous.get("verdict")), previous.get("verdict"))
+            if isinstance(previous, dict) and all(previous.get(f) == d[f] for f in ("agent", "task", "verdict", "claim")):
+                print("already recorded: {agent} #{task} {verdict}".format(**d))
+                sys.exit(0)
+    mark = {"confirmed": "✓", "rejected": "✗", "partial": "≈"}[d["verdict"]]
+    with (root / (d["agent"] + ".log")).open("a") as log:
+        log.write("{} verdict task #{}: {} — {}\n".format(mark, d["task"], d["verdict"], d["claim"]))
+    with verdicts.open("a") as output:
+        output.write(json.dumps(d, ensure_ascii=False) + "\n")
+print("recorded: {agent} #{task} {verdict}".format(**d), flush=True)
+hook("verdict-recorded", str(root), d["project"], [str(d[k]) for k in ("agent", "task", "verdict", "claim", "how")])
+# Persist first. A duplicate exits above and must never produce another observation.
+if d["verdict"] != "confirmed" and os.environ.get("AI_SELF_IMPROVE", "off") != "off" and Path(os.environ["AI_SELF_IMPROVE"]).is_file():
+    try:
+        # Resolve scope only after persistence, and only for self-improve.
+        project_scope = subprocess.check_output([
+            "bash", "-c", "cd -- \"${AI_PROJECT:-$PWD}\" >/dev/null && printf \"%s\" \"$PWD\"",
+        ], text=True, stderr=subprocess.DEVNULL)
+        os.environ["AI_PROJECT"] = project_scope
+        engine = os.environ["AI_SELF_IMPROVE"]
+        model = ""
+        for line in (root / (d["agent"] + ".tasks")).read_text(errors="replace").splitlines():
+            fields = line.split("\t")
+            if fields[:2] == [str(d["task"]), "start"] and len(fields) > 3:
+                model = fields[3]
+        pattern = "ai-verdict-" + d["agent"] + ("-" + model if model else "")
+        try:
+            timeout = float(os.environ.get("AI_SELF_IMPROVE_TIMEOUT", "20"))
+        except ValueError:
+            timeout = float("nan")
+        if not math.isfinite(timeout) or timeout <= 0:
+            timeout = 20
+            print("ai-verdict: warning: AI_SELF_IMPROVE_TIMEOUT invalid; using 20s", file=sys.stderr)
+        with subprocess.Popen([
+            sys.executable, engine, "record",
+            "--scope=" + os.environ["AI_PROJECT"],
+            "--pattern=" + pattern, "--kind=failure", "--source=agent",
+            "--task=" + "{project}/{run}/{agent}#{task}".format(**d),
+            "--lesson=" + d["claim"],
+            "--evidence=" + ("orchestrator: " + d["verdict"] + " — " + (d["how"] or "verification unspecified")),
+        ], start_new_session=True, stdout=subprocess.DEVNULL) as process:
+            try:
+                rc = process.wait(timeout=timeout)
+            except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                try:
+                    if process.poll() is None:
+                        try:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                finally:
+                    process.wait()
+                raise
+            if rc:
+                print("ai-verdict: warning: self-improve: observation not recorded (rc={})".format(rc), file=sys.stderr)
+    except subprocess.CalledProcessError:
+        target = os.environ.get("AI_PROJECT") or os.environ.get("PWD") or "<cwd>"
+        print("ai-verdict: warning: project dir missing: " + target + "; self-improve skipped", file=sys.stderr)
+    except subprocess.TimeoutExpired:
+        print("ai-verdict: warning: self-improve: observation not recorded (timeout {}s)".format(timeout), file=sys.stderr)
+    except Exception as exc:
+        print("ai-verdict: warning: self-improve failed: " + " ".join(str(exc).splitlines()), file=sys.stderr)
+' "$project" "$run_ts" "$agent" "$task" "$verdict" "$claim" "$how" "$AI_RUN" "$(dirname "$(readlink -f "$0")")/../share" || exit 1

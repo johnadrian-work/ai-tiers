@@ -1,0 +1,402 @@
+"""Render regressions without a tmux server; run from test-team.sh."""
+import os, pathlib, re, select, shlex, signal, subprocess, tempfile, time
+import unicodedata
+def cells(s):
+    return sum(0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in ('W','F') else 1 for c in s)
+repo = pathlib.Path(__file__).resolve().parents[1]
+available_locales = {name.lower().replace('utf-8', 'utf8') for name in
+    subprocess.run(['locale', '-a'], capture_output=True, text=True, check=True).stdout.splitlines()}
+locales = ['C', 'C.UTF-8']
+if 'en_us.utf8' in available_locales:
+    locales.append('en_US.UTF-8')
+# Exercise the shared filter explicitly under UTF-8, independent of suite locale.
+for locale in locales:
+    cleaned = subprocess.run([repo/'bin/ai-pane', '--clean'],
+        input='\u0219漢\x1b[2Jx\x1b]52;c;QQ\x07y'.encode(),
+        env=dict(os.environ, LC_ALL=locale), capture_output=True, check=True)
+    assert cleaned.stdout == '\u0219漢xy'.encode() and not cleaned.stderr, cleaned
+    sample = '\u0219 ▎ — 漢字'
+    controls = bytes(c for c in range(32) if c != 10) + b'\x7f'
+    cleaned = subprocess.run([repo/'bin/ai-pane', '--clean'],
+        input=sample.encode()+controls+b'\n', env=dict(os.environ, LC_ALL=locale),
+        capture_output=True, check=True)
+    assert cleaned.stdout == sample.encode()+b'\n' and not cleaned.stderr, cleaned
+with tempfile.TemporaryDirectory() as tmp:
+    root = pathlib.Path(tmp); run = root / 'run'; run.mkdir(); mock = root / 'bin'; mock.mkdir()
+    (mock / 'tmux').write_text('#!/bin/sh\ncase "$1" in show) echo "${TEST_FOCUS:-}";; display-message) echo "1 1 0 1";; esac\nexit 0\n'); (mock / 'tmux').chmod(0o755)
+    env = dict(os.environ, PATH=f'{mock}:'+os.environ['PATH'], TERM='xterm', COLUMNS='140', LINES='12', AI_LAYOUT='classic', LC_ALL='C.UTF-8')
+    def render(mode, rows=12, cols=140):
+        p = subprocess.Popen([repo/'bin/ai-pane', mode, run], env=dict(env, LINES=str(rows), COLUMNS=str(cols)), stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        out = b''; deadline = time.monotonic()+5
+        try:
+            while time.monotonic()<deadline:
+                if b'\x1b[J' in out: break
+                if select.select([p.stdout], [], [], .1)[0]:
+                    chunk = os.read(p.stdout.fileno(), 65536)
+                    if not chunk: break
+                    out += chunk
+        finally:
+            os.killpg(p.pid, signal.SIGKILL)
+            tail, err = p.communicate()
+            out += tail
+        assert b'\x1b[J' in out, (mode, out, err)
+        assert not err, err
+        render.raw = out
+        # Replay cursor moves and erases in a bounded terminal; never flatten overwrites.
+        screen = [[' '] * cols for _ in range(rows)]; y = x = 0
+        for token in re.findall(r'\x1b\[[0-9;?]*[A-Za-z]|[^\x1b]', out.decode()):
+            if token.startswith('\x1b'):
+                code = token[-1]; args = token[2:-1]
+                if code == 'H':
+                    parts = [int(v or 1) for v in args.split(';')]
+                    assert not args or 1 <= parts[0] <= rows, (rows, token, out)
+                    y = min(rows-1, (parts[0] if args else 1)-1)
+                    x = min(cols-1, (parts[1] if len(parts)>1 else 1)-1)
+                elif code in ('J', 'K'):
+                    if args == '2': screen = [[' '] * cols for _ in range(rows)]
+                    else:
+                        for col in range(min(x,cols),cols): screen[y][col]=' '
+                        if code == 'J':
+                            for row in range(y+1,rows): screen[row]=[' ']*cols
+                continue
+            if token == '\n': y=min(rows-1,y+1); x=0; continue
+            if token == '\r': x=0; continue
+            n=cells(token)
+            if not n: continue
+            if x+n>cols:
+                y+=1; x=0
+                if y>=rows: screen.pop(0); screen.append([' ']*cols); y=rows-1
+            screen[y][x]=token
+            if n==2: screen[y][x+1]=''
+            x+=n
+        return '\n'.join(''.join(row).rstrip() for row in screen)
+    (run/'team.env').write_text('codex=review\nagy=review\n')
+    for a, state in [('codex','idle'),('agy','done')]:
+        (run/f'{a}.status').write_text(state); (run/f'{a}.cur').write_text('2\t1\t0\n')
+        (run/f'{a}.log').write_text(''); (run/f'{a}.last.md').write_text('answer\n'*30)
+    stamp = subprocess.check_output(['stat', '-c', '%.9Y', run/'agy.status'], text=True)
+    (run/'agy.2.seen').write_text(stamp)
+    (run/'verdicts.jsonl').write_text('{"agent":"agy","task":1,"verdict":"confirmed"}\n')
+    for skin in ('emerald', 'catppuccin', 'cobalt', 'brass', 'poarta', 'vatra', 'v7'):
+        env['AI_THEME'] = skin
+        palette = subprocess.check_output(['bash', '-c',
+            '. "$1/share/theme.sh"; printf "%s\\n" "$T_GROUND" "$T_HINT" "$T_OK"',
+            'bash', str(repo)], env=env, text=True).splitlines()
+        def ansi_color(value, background=False):
+            return ('\x1b[' + ('48' if background else '38') + ';2;' +
+                    ';'.join(str(int(value[i:i+2], 16)) for i in (1,3,5)) + 'm').encode()
+        for mode in ('--roster', '--detail', '--plan'):
+            render(mode)
+            if palette[0]:
+                assert ansi_color(palette[0], True) in render.raw, (skin, mode)
+            else:
+                assert b'\x1b[48;' not in render.raw, (skin, mode)
+            if mode == '--roster':
+                assert ansi_color(palette[1]) in render.raw and ansi_color(palette[2]) in render.raw, skin
+    env.pop('AI_THEME')
+    out = render('--roster')
+    lines = [l for l in out.splitlines() if re.match('[○✓].*(codex|agy)', l)]
+    assert len(lines)==2, out
+    assert 'idle' in lines[0] and 'answered' in lines[1], lines
+    assert lines[0].index('review') == lines[1].index('review'), lines
+    assert 'confirmed' not in lines[1] and 'unchecked' in lines[1], lines
+    (run/'verdicts.jsonl').write_text('{"agent":"codex","task":2,"verdict":"partial"}\nBROKEN\n{"agent":"agy","task":2,"verdict":"confirmed"}\n')
+    out=render('--roster'); lines=out.splitlines(); assert 'partial' not in lines[1] and 'confirmed' in lines[2], out
+    # Exact task identity, JSON order/types, and truncated records.
+    (run/'verdicts.jsonl').write_text('{"verdict":"rejected","task":20,"agent":"agy"}\n'
+        '{"verdict":"partial","task":"2","agent":"agy"}\n'
+        '{"agent":"agy","task":2,"verdict":"confirmed"')
+    out=render('--roster')
+    assert 'partial' in out and 'rejected' not in out and 'confirmed' not in out, out
+    bar=subprocess.check_output([repo/'bin/ai-pane','--bar',run,'260','0'],env=env,text=True)
+    assert '2 verdicts' in bar, bar
+    # Terminal-cell alignment: accents and CJK consume different byte/cell widths.
+    (run/'team.env').write_text('codex=\u0219tiin\u021b\u0103\nagy=漢字\n')
+    out=render('--roster')
+    lines=[l for l in out.splitlines() if re.match('[○✓].*(codex|agy)', l)]
+    assert cells(lines[0].split('\u0219tiin\u021b\u0103')[0]) == cells(lines[1].split('漢字')[0]), lines
+    assert cells(lines[0].rsplit('—',1)[0]) == cells(lines[1].split('partial')[0]), lines
+    out=render('--detail',8); assert out.splitlines()[6].strip() == '… +26 more lines', out
+    assert out.count('prefix z zoom') == 1, out
+    tiny=render('--detail',6,12)
+    assert '✓0' not in tiny and '~0' not in tiny and '✗0' not in tiny, tiny
+    narrow=render('--detail',6,30); assert all(cells(line)<=30 for line in narrow.splitlines()), narrow
+    (run/'agy.last.md').write_text('short answer\n'); assert 'more lines' not in render('--detail',8)
+    assert (run/'agy.2.seen').read_text() == stamp
+
+    (run/'plan.md').write_text(''); empty=render('--plan'); assert 'no steps yet' in empty
+    (run/'plan.md').write_text('text'); assert 'plan.md has no checklist lines' in render('--plan')
+    (run/'plan.md').write_text('- [x] one\n- [x] two\n- [~] current\n- [ ] next step\n- [ ] five\n- [ ] six\n')
+    out=render('--plan'); assert not any(t in out.split() for t in ('one','two','five','six')), out
+    assert '✓ 2 steps done' in out and '● current' in out and 'next: next step (+2 after)' in out, out
+    (run/'claude.status').write_text('waiting'); out=render('--roster'); assert 'ACT NOW' in out and 'claude needs you' in out and 'reply in the left pane' in out
+    out=render('--roster',6)
+    assert 'codex' in out and 'agy' in out and 'ACT NOW' in out, out
+    (run/'claude.status').write_text('permission'); assert 'claude approve' in render('--roster')
+    (run/'claude.status').write_text('running'); out=render('--roster'); assert 'ACT NOW' not in out and out.splitlines()[0].startswith('  AGENT'), out
+    # Numeric verdict identity, inactive stale tasks, queue and exact row attribution.
+    (run/'claude.status').write_text('running')
+    (run/'agy.cur').write_text('01\t1\t0\n')
+    (run/'verdicts.jsonl').write_text('{"agent":"agy","task":10,"verdict":"confirmed"}\n'
+        '{"verdict":"rejected","task":"1","agent":"agy"}\n'
+        '{"agent":"codex","task":"-","verdict":"confirmed"}\n')
+    out=render('--roster'); lines=out.splitlines()
+    assert 'rejected' in lines[2] and 'confirmed' not in out, out
+    (run/'jobs/codex.1').mkdir(parents=True)
+    out=render('--roster'); assert 'queued' in out.splitlines()[1] and '+1' in out.splitlines()[1] and '#2' not in out.splitlines()[1], out
+    (run/'claude.status').write_text('waiting')
+    out=render('--roster',3,30)
+    assert len(out.splitlines()) == 3 and out.splitlines()[0].startswith('ACT NOW') and 'codex' in out.splitlines()[2] and 'AGENT' not in out, out
+    assert all(cells(line)<=30 for line in out.splitlines()), out
+    (run/'claude.status').write_text('running')
+    for count in (3,5,7):
+        names=['codex','agy','qwen','w1','w2','w3','w4'][:count]
+        (run/'team.env').write_text(''.join(a+'=review\n' for a in names))
+        for a in names: (run/(a+'.status')).write_text('idle')
+        # Empty queue fixture so every agent has exactly one idle row.
+        if (run/'jobs/codex.1').exists(): (run/'jobs/codex.1').rmdir()
+        out=render('--roster',count+1)
+        assert [line.split()[1] for line in out.splitlines()[1:]] == names, out
+        assert out.count('idle')==count, out
+    env['TEST_FOCUS']='codex'
+    (run/'codex.status').write_text('failed')
+    (run/'agy.status').write_text('stalled')
+    (run/'qwen.status').write_text('running')
+    (run/'w1.status').write_text('running')
+    out=render('--roster',4,100)
+    assert out.splitlines()[1].startswith('▸ codex') and out.splitlines()[2].startswith('! agy'), out
+    assert out.splitlines()[3].startswith('  +5 · qwen w1 w2 w3 w4'), out
+    out=render('--roster',8,70)
+    assert len(out.splitlines()) == 8 and out.splitlines()[1].startswith('▸ codex'), out
+    assert all(cells(line)<=70 for line in out.splitlines()), out
+    env.pop('TEST_FOCUS')
+    (run/'team.env').write_text('agy=review\n')
+    (run/'agy.status').write_text('done')
+    # Controls from repository answers/logs must disappear before adding ANSI styles.
+    hostile='hello\x1b[2J\x1b]52;c;PAYLOAD\x07world\rOVER\tTAB'
+    (run/'agy.last.md').write_text(hostile+'\n')
+    out=render('--detail',8)
+    assert 'helloworldOVERTAB' in out and 'PAYLOAD' not in out, out
+    (run/'agy.status').write_text('running'); (run/'agy.log').write_text(hostile+'\n')
+    out=render('--detail',12)
+    assert 'helloworldOVERTAB' in out and 'PAYLOAD' not in out, out
+    (run/'plan.md').write_text('- [x] only\n')
+    assert 'All 1 step done · last: only' in render('--plan')
+    (run/'plan.md').write_text('- [x] first\n- [x] last\n')
+    assert 'All 2 steps done · last: last' in render('--plan')
+    # A model beginning with '-' remains byte-for-byte intact; focus marker visible.
+    (run/'agy.tasks').write_text('1\tstart\t0\t-x\n')
+    env['TEST_FOCUS']='agy'
+    out=render('--roster'); assert out.splitlines()[1].startswith('▸ agy') and '-x' in out.splitlines()[1], out
+    env.pop('TEST_FOCUS')
+    # A missing status mtime between reads falls back to now, no arithmetic error.
+    (mock/'stat').write_text('#!/bin/sh\ncase "$*" in *claude.status*) exit 1;; esac\nexec /usr/bin/stat "$@"\n')
+    (mock/'stat').chmod(0o755)
+    (run/'claude.status').write_text('waiting')
+    assert 'claude needs you' in render('--roster')
+    (mock/'stat').unlink()
+    (run/'claude.status').write_text('running'); (run/'agy.status').write_text('idle')
+    p=subprocess.Popen([repo/'bin/ai-pane','--roster',run],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
+    time.sleep(2.2)
+    os.killpg(p.pid,signal.SIGKILL); output,err=p.communicate()
+    assert not err and output.count(b'\x1b[H')==1, (output,err)
+    # Invalid bytes in each disk input must leave TEAM visible.
+    for filename in ('agy.role', 'team.env', 'agy.tasks'):
+        path=run/filename; old=path.read_bytes() if path.exists() else None
+        if filename=='team.env': path.write_bytes(b'agy=rev\xff\x9biew\n')
+        elif filename.endswith('.tasks'): path.write_bytes(b'1\tstart\t1\trev\xff\x9biew\n')
+        else: path.write_bytes(b'rev\xff\x9biew\n')
+        assert 'AGENT' in render('--roster'), filename
+        if old is None: path.unlink()
+        else: path.write_bytes(old)
+    # Corrupt phase ledger and current task must keep roster alive, including codex.
+    (run/'team.env').write_text('codex=review\nagy=review\n')
+    (run/'codex.status').write_text('running')
+    (run/'codex.cur').write_text('1\t1\tbad\n')
+    (run/'codex.phases').write_bytes(b'\xff\xfe')
+    assert 'codex' in render('--roster')
+    (run/'codex.cur').write_bytes(b'\xff\xfe')
+    assert 'codex' in render('--roster')
+    (run/'team.env').write_text('agy=review\n')
+    cur=run/'agy.cur'; old=cur.read_bytes() if cur.exists() else None
+    cur.write_text('9'*5000+'\t1\t0\n'); (run/'agy.status').write_text('running')
+    assert 'AGENT' in render('--roster')
+    if old is None: cur.unlink()
+    else: cur.write_bytes(old)
+    (run/'agy.status').write_text('idle')
+    # Generated brief view is tested as executed shell, with hostile repo content.
+    source=(repo/'bin/ai-team').read_text()
+    view=source.split("cat <<'VIEW'\n",1)[1].split('\nVIEW',1)[0]
+    (root/'brief.md').write_text('header\nheader\n'+hostile+'\n')
+    script=root/'brief-view.sh'; script.write_text('ink=; rule=;\ncleaner='+str(repo/'bin/ai-pane')+'\n'+view)
+    p=subprocess.Popen(['bash',script],env=dict(env,COLUMNS='25',LINES='1'),stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
+    try:
+        assert select.select([p.stdout],[],[],3)[0]
+        output=os.read(p.stdout.fileno(),65536)
+    finally:
+        os.killpg(p.pid,signal.SIGKILL); _,err=p.communicate()
+    assert not err,err
+    assert b'PAYLOAD' not in output and b'\x1b]52' not in output and b'\r' not in output and b'\t' not in output,output
+    # Real terminal output: stale inherited dimensions cannot override tmux pane size.
+    (mock/'tmux').write_text('#!/bin/sh\ncase "$*" in *pane_width*) echo 30;; *pane_height*) echo 3;; esac\n')
+    master,slave=os.openpty()
+    p=subprocess.Popen([repo/'bin/ai-pane','--roster',run],env=dict(env,TMUX_PANE='%1'),stdout=slave,stderr=subprocess.PIPE,start_new_session=True)
+    os.close(slave); output=b''
+    try:
+        deadline=time.monotonic()+3
+        while time.monotonic()<deadline and b'\x1b[J' not in output:
+            if select.select([master],[],[],.1)[0]: output+=os.read(master,65536)
+    finally:
+        os.killpg(p.pid,signal.SIGKILL); _,err=p.communicate(); os.close(master)
+    assert not err and b'\x1b[J' in output,(output,err)
+    assert all(int(r)<=3 for r in re.findall(rb'\x1b\[(\d+);1H',output)),output
+    # Transient empty tmux dimensions fall back before calling renderer.
+    (mock/'tmux').write_text('#!/bin/sh\nexit 0\n')
+    master,slave=os.openpty()
+    p=subprocess.Popen([repo/'bin/ai-pane','--roster',run],env=dict(env,TMUX_PANE='%1'),stdout=slave,stderr=subprocess.PIPE,start_new_session=True)
+    os.close(slave); output=b''
+    try:
+        deadline=time.monotonic()+3
+        while time.monotonic()<deadline and b'\x1b[J' not in output:
+            if select.select([master],[],[],.1)[0]: output+=os.read(master,65536)
+    finally:
+        os.killpg(p.pid,signal.SIGKILL); _,err=p.communicate(); os.close(master)
+    assert not err and b'AGENT' in output,(output,err)
+    # Exercise the generated layout hook without a server, including its exact geometry.
+    source=(repo/'bin/ai-team').read_text()
+    hook=source.split("cat <<'LAYOUT'\n",1)[1].split('\nLAYOUT',1)[0]
+    (mock/'tmux').write_text('#!/bin/sh\ncase "$*" in *window_height*) echo "$TEST_HEIGHT";; *window_width*) echo 209;; *select-layout*) printf "%s" "$4" > "$TEST_LAYOUT";; esac\n')
+    layout=root/'layout.sh'
+    for n,h,expected in [(3,49,[4,36,4,1]),(7,49,[8,32,4,1]),(1,16,[2,6,3,1]),(2,16,[3,6,2,1]),(3,16,[3,6,2,1]),(7,15,[3,5,2,1])]:
+        layout.write_text(f'preset=classic; bp=%4; pp=%3; lp=%1; dp=%2; main=%0; n={n}\n'+hook)
+        subprocess.run(['bash',layout],env=dict(env,TEST_HEIGHT=str(h),TEST_LAYOUT=str(root/'geometry')),check=True)
+        geometry=(root/'geometry').read_text()
+        checksum,body=geometry.split(',',1); value=0
+        for c in body: value=(((value>>1)|((value&1)<<15))+ord(c))&65535
+        assert int(checksum,16)==value
+        leaves=re.findall(r'(\d+)x(\d+),(\d+),(\d+),(\d+)(?=[,}\]])',body)
+        right=leaves[1:]
+        actual=[int(cell[1])-(i==0) for i,cell in enumerate(right)]
+        assert actual==expected, (n,h,geometry,actual)
+        assert sum(int(cell[1]) for cell in right)+3==h, geometry
+print('attention: terminal buffer, control injection, verdicts, focus, redraw and 6 layout geometries passed')
+
+# Direct renderer: invalid UTF-8/C1, huge numeric keys, malformed rows/times/sizes.
+with tempfile.TemporaryDirectory() as tmp:
+    root=pathlib.Path(tmp)
+    huge='9'*5000
+    (root/'verdicts.jsonl').write_text('{"agent":"codex","task":"'+huge+'","verdict":"confirmed"}\n')
+    args=['python3','-I',str(repo/'share/team-render.py'),tmp,'','','100','codex','\x1b]52;c;PAYLOAD\x07needs you\u009b','0']+['']*6
+    data=('broken\n'+'\t'.join(['extra']*11)+'\n'+'\t'.join(['codex','done',huge,'bad','','0','review','model','1','answer'])+'\n').encode()
+    data+=b'codex\trunning\t1\tbad\tbad\t0\trev\xff\x9b\xc2\x9b\x1b[2Jiew\tmodel\t0\tanalyzing\n'
+    result=subprocess.run(args,input=data,capture_output=True,check=True)
+    assert not result.stderr and b'confirmed' in result.stdout and b'PAYLOAD' not in result.stdout, result
+    assert b'\xef\xbf\xbd' in result.stdout and b'\xc2\x9b' not in result.stdout, result
+    # Zero-width categories keep ROLE/MODEL alignment identical.
+    args[4:6]=['140','10']
+    def direct(role):
+        row='\t'.join(['codex','idle','-','0','0','0',role,'MODEL','0','queued'])+'\n'
+        return subprocess.run(args,input=row.encode(),capture_output=True,check=True).stdout.decode()
+    assert direct('ab') == direct('a\u200b\ufe0f\u0e31b').translate(dict.fromkeys(map(ord, '\u200b\ufe0f\u0e31')))
+    for locale in locales:
+        result=subprocess.run([repo/'bin/ai-pane','--clean'],input=b'a\x9b\xc2\x9bb\n',env=dict(os.environ,AI_THEME='bogus',LC_ALL=locale),capture_output=True,check=True)
+        assert result.stdout==b'ab\n' and not result.stderr,result
+    # Layout waits during zoom, and all emitted pane heights stay positive.
+    mock=root/'tmux'; geometry=root/'geometry'
+    mock.write_text('#!/bin/sh\ncase "$*" in *window_zoomed_flag*) echo "$ZOOM";; *window_height*) echo "$HEIGHT";; *window_width*) echo 160;; *select-layout*) printf "%s" "$4" > "$GEOMETRY";; esac\n')
+    mock.chmod(0o755)
+    hook=(repo/'bin/ai-team').read_text().split("cat <<'LAYOUT'\n",1)[1].split('\nLAYOUT',1)[0]
+    script=root/'layout.sh'; script.write_text('preset=classic; bp=%4; pp=%3; lp=%1; dp=%2; main=%0; n=7\n'+hook)
+    (root/'claude.status').write_text('waiting')
+    for n,h in ((n,h) for n in (1,2,7) for h in range(5,17)):
+        script.write_text(f'preset=classic; bp=%4; pp=%3; lp=%1; dp=%2; main=%0; n={n}\n'+hook)
+        geometry.unlink(missing_ok=True)
+        e=dict(os.environ,PATH=str(root)+':'+os.environ['PATH'],ZOOM='0',HEIGHT=str(h),GEOMETRY=str(geometry))
+        subprocess.run(['bash',script],env=e,capture_output=True)
+        if geometry.exists():
+            assert not (root/'layout.pending').exists()
+            leaves=re.findall(r'(\d+)x(\d+),(\d+),(\d+),(\d+)(?=[,}\]])',geometry.read_text())[1:]
+            heights=[int(c[1])-(i==0) for i,c in enumerate(leaves)]
+            assert min(heights)>0,(h,heights)
+            if h>=15: assert heights[0]>=4,(h,heights)
+        geometry.unlink(missing_ok=True)
+        result=subprocess.run(['bash',script],env=dict(e,ZOOM='1'),capture_output=True)
+        assert result.returncode != 0 and not geometry.exists(),result
+        assert (root/'layout.pending').exists()
+    # BRIEF remains valid UTF-8 and within terminal cells even under C.
+    view=(repo/'bin/ai-team').read_text().split("cat <<'VIEW'\n",1)[1].split('\nVIEW',1)[0]
+    (root/'brief.md').write_text('header\nheader\n'+'漢字\u0219\u021b\u0103\u00ee\u00e2'*10)
+    script=root/'brief-view.sh'; script.write_text('ink=; rule=;\ncleaner='+str(repo/'bin/ai-pane')+'\n'+view)
+    for locale in locales:
+        p=subprocess.Popen(['bash',script],env=dict(os.environ,TERM='xterm',COLUMNS='20',LC_ALL=locale),stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
+        try:
+            assert select.select([p.stdout],[],[],3)[0]
+            output=os.read(p.stdout.fileno(),65536).decode()
+            assert cells(re.sub(r'\x1b\[[0-9;]*[A-Za-z]','',output))<=20,output
+        finally:
+            os.killpg(p.pid,signal.SIGKILL); p.communicate()
+print('attention: malformed input, huge keys, controls, zoom, short layouts and brief cells passed')
+
+# A transient renderer failure produces readable fallback and retries identical state.
+with tempfile.TemporaryDirectory() as tmp:
+    import shutil
+    root=pathlib.Path(tmp); (root/'bin').mkdir(); (root/'share').mkdir(); (root/'run').mkdir()
+    shutil.copy2(repo/'bin/ai-pane',root/'bin/ai-pane')
+    shutil.copy2(repo/'share/theme.sh',root/'share/theme.sh')
+    shutil.copy2(repo/'share/config.sh',root/'share/config.sh')
+    shutil.copy2(repo/'share/agents.tsv',root/'share/agents.tsv')
+    shutil.copy2(repo/'share/phases.py',root/'share/phases.py')
+    shutil.copytree(repo/'share/themes',root/'share/themes')
+    (root/'share/team-render.py').write_text("import pathlib,sys\np=pathlib.Path(sys.argv[1])/'attempt'\nif not p.exists():\n p.touch(); sys.exit(1)\nprint('RENDER RECOVERED\\x1b[J',end='')\n")
+    (root/'run/team.env').write_text('codex=review\n')
+    (root/'run/codex.status').write_text('idle')
+    (root/'bin/tmux').write_text('#!/bin/sh\nexit 0\n'); (root/'bin/tmux').chmod(0o755)
+    p=subprocess.Popen([root/'bin/ai-pane','--roster',root/'run'],env=dict(os.environ,PATH=str(root/'bin')+':'+os.environ['PATH'],TERM='xterm',COLUMNS='80',LINES='10'),stdout=subprocess.PIPE,stderr=subprocess.PIPE,start_new_session=True)
+    output=b''
+    try:
+        deadline=time.monotonic()+5
+        while time.monotonic()<deadline and b'RENDER RECOVERED' not in output:
+            if select.select([p.stdout],[],[],.1)[0]: output+=os.read(p.stdout.fileno(),65536)
+        assert b'TEAM render failed; retrying' in output and b'RENDER RECOVERED' in output,output
+    finally:
+        os.killpg(p.pid,signal.SIGKILL); _,err=p.communicate()
+    assert not err,err
+print('attention: transient renderer failure retries identical frame')
+
+# load_team must not launch Python as agent/frame count grows.
+with tempfile.TemporaryDirectory() as tmp:
+    root=pathlib.Path(tmp); mock=root/'bin'; mock.mkdir(); run=root/'run'; run.mkdir()
+    import shutil
+    real_python=shutil.which('python3')
+    calls=root/'calls'
+    (mock/'python3').write_text(f'#!/bin/sh\necho call >> "{calls}"\nexec "{real_python}" "$@"\n')
+    (mock/'python3').chmod(0o755)
+    source=(repo/'bin/ai-pane').read_text()
+    loader=source[source.index('load_team() {'):source.index('# ai-team starts every log')]
+    num=source[source.index('num() {'):].splitlines()[0]
+    agents=f'BIN={shlex.quote(str(repo / "bin"))}\n. {shlex.quote(str(repo / "share/config.sh"))}\n'+source[source.index('# Valid agent names'):source.index('load_team() {')]
+    cleaner=source[source.index('clean() {'):source.index('\nnum() {')]
+    names=['codex','agy','qwen','w1','w2','w3','w4']
+    for count in (1,7):
+        (run/'team.env').write_text(''.join(a+'=review\n' for a in names[:count]))
+        for a in names:
+            (run/(a+'.status')).write_text('done')
+            (run/(a+'.role')).write_bytes(b'rev\xff\x9biew')
+            (run/(a+'.tasks')).write_text('1\tstart\t0\tmodel\n')
+        script='set -uo pipefail\n'+cleaner+'\n'+num+'\n'+agents+loader+'\ndeclare -A ST ROLE MODEL TASK T0 T1 Q ACT OFF END UNSEEN\nrun=$1\nfor frame in 1 2 3; do load_team; done\n'
+        result=subprocess.run(['bash','-c',script,'bash',run],env=dict(os.environ,PATH=str(mock)+':'+os.environ['PATH']),capture_output=True)
+        assert result.returncode==0 and not result.stderr, result
+        assert not calls.exists(), calls.read_text() if calls.exists() else ''
+    # Force size() through tmux on a real PTY; empty dimensions must be harmless.
+    import pty
+    (mock/'tmux').write_text('#!/bin/sh\nexit 0\n'); (mock/'tmux').chmod(0o755)
+    master,slave=pty.openpty()
+    p=subprocess.Popen([repo/'bin/ai-pane','--plan',run],env=dict(os.environ,PATH=str(mock)+':'+os.environ['PATH'],TERM='xterm',TMUX_PANE='%1'),stdout=slave,stderr=subprocess.PIPE,start_new_session=True)
+    os.close(slave)
+    try:
+        assert select.select([master],[],[],3)[0]
+        os.read(master,65536)
+    finally:
+        os.killpg(p.pid,signal.SIGKILL); _,err=p.communicate(); os.close(master)
+    assert not err,err
+print('attention: no Python in load_team; empty tmux plan dimensions passed')

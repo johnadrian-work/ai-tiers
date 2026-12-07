@@ -1,0 +1,187 @@
+#!/usr/bin/env -S python3 -I
+"""ai-stats — how good each helper agent has been, from evidence in ~/.ai-runs.
+
+Evidence per run dir (~/.ai-runs/<project>/<timestamp>/):
+  verdicts.jsonl  one line per claim the orchestrator checked (ai-verdict)
+  <agent>.tasks   task ledger written only by ai-task (start / done / failed / timeout / quota)
+Logs are never parsed for counts: they hold free text that can mimic any marker.
+
+Usage:
+  ai stats                      all projects, per agent
+  ai stats <project>            one project, per agent
+  ai-stats --for-orchestrator <project>   compact block injected into a new team
+"""
+import json
+import os
+import re
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+RUNS = Path(os.environ.get("AI_RUNS_DIR", Path.home() / ".ai-runs"))
+AGENTS = tuple((Path(__file__).resolve().parent.parent / "share/agents.tsv").read_text().splitlines())
+MIN_N = 5  # below this a rate is noise, say so
+
+
+def ledger_lines(path):
+    for number, raw in enumerate(path.read_bytes().split(b"\n"), 1):
+        raw = raw.rstrip(b"\r")
+        if not raw:
+            continue
+        try:
+            fields = raw.decode("utf-8").split("\t")
+            if len(fields) not in (3, 4) or not fields[0].isascii() or not fields[0].isdigit():
+                raise ValueError("invalid task number or fields")
+            int(fields[0])
+            if fields[1] not in ("start", "done", "failed", "timeout", "interrupted", "intrerupt", "quota"):
+                raise ValueError("invalid outcome")
+        except (UnicodeDecodeError, ValueError):
+            print(f"ai-stats: {path}:{number}: corrupt row ignored", file=sys.stderr)
+            continue
+        yield fields
+
+
+def ledger(rows):
+    """Outcomes from <agent>.tasks (written only by ai-task): {task#: outcome}."""
+    out = {}
+    for parts in rows:
+        if len(parts) in (3, 4) and parts[0].isdigit():
+            n = int(parts[0])
+            out[n] = parts[1] if parts[1] != "start" else out.get(n, "running")
+    return out
+
+
+def collect(project=None):
+    s = defaultdict(lambda: defaultdict(int))
+    runs = set()
+    if not RUNS.is_dir():
+        return s, runs
+    for pdir in sorted(RUNS.iterdir()):
+        if not pdir.is_dir() or (project and pdir.name != project):
+            continue
+        for run in sorted(pdir.iterdir()):
+            if not run.is_dir():
+                continue
+            models = {}
+            known_tasks = {}
+            for a in AGENTS:
+                lf = run / f"{a}.tasks"
+                if not lf.is_file():
+                    continue
+                rows = list(ledger_lines(lf))
+                tasks = ledger(rows)
+                known_tasks[a] = tasks
+                for fields in rows:
+                    if len(fields) == 4 and fields[1] == "start" and fields[3] in ("haiku", "sonnet", "opus"):
+                        models[(a, int(fields[0]))] = fields[3]
+                        d = s[f"{a}/{fields[3]}"]
+                        d["tasks"] += 1
+                        outcome = tasks.get(int(fields[0]))
+                        d["failed"] += outcome in ("failed", "timeout", "interrupted", "intrerupt")
+                        d["timeout"] += outcome == "timeout"
+                        d["quota"] += outcome == "quota"
+                if not tasks:
+                    continue  # agent was on the team but never got a task
+                runs.add((pdir.name, run.name))
+                s[a]["tasks"] += len(tasks)
+                s[a]["failed"] += sum(1 for o in tasks.values() if o in ("failed", "timeout", "interrupted", "intrerupt"))
+                s[a]["quota"] += sum(1 for o in tasks.values() if o == "quota")
+                s[a]["timeout"] += sum(1 for o in tasks.values() if o == "timeout")
+            vf = run / "verdicts.jsonl"
+            if vf.is_file():
+                for line in vf.read_text(errors="replace").split("\n"):  # not splitlines(): U+2028 in a claim is not a record end
+                    try:
+                        v = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(v, dict):
+                        v["verdict"] = {"confirmat": "confirmed", "respins": "rejected"}.get(str(v.get("verdict")), v.get("verdict"))
+                    if isinstance(v, dict) and v.get("agent") in AGENTS and v.get("verdict") in ("confirmed", "rejected", "partial"):
+                        if v["agent"] in known_tasks and (type(v.get("task")) is not int or v["task"] not in known_tasks[v["agent"]]):
+                            continue
+                        s[v["agent"]][v["verdict"]] += 1
+                        model = models.get((v["agent"], v["task"])) if v["agent"] in known_tasks else None
+                        if model:
+                            s[f"{v['agent']}/{model}"][v["verdict"]] += 1
+                        runs.add((pdir.name, run.name))
+    return s, runs
+
+
+def rate(d):
+    n = d["confirmed"] + d["rejected"] + d["partial"]
+    if n == 0:
+        return n, None
+    return n, (d["confirmed"] + 0.5 * d["partial"]) / n
+
+
+def human(project):
+    s, runs = collect(project)
+    scope = project or "all projects"
+    print(f"\n  ai stats · {scope} · {len(runs)} runs\n")
+    if not s:
+        print("  nothing yet — start a team (ai → t) and let claude record verdicts.\n")
+        return
+    print(f"  {'agent':<7}{'tasks':>8}{'failed':>8}{'timeout':>9}{'quota':>8}   {'claims':>9}{'conf':>6}{'rej':>6}{'part':>6}   precision")
+    for a in sorted(s):
+        d = s.get(a)
+        if not d:
+            continue
+        n, r = rate(d)
+        prec = "—" if r is None else f"{r:.0%}" + ("  (small n)" if n < MIN_N else "")
+        print(f"  {a:<7}{d['tasks']:>8}{d['failed']:>8}{d['timeout']:>9}{d['quota']:>8}   {n:>9}{d['confirmed']:>6}"
+              f"{d['rejected']:>6}{d['partial']:>6}   {prec}")
+    print(f"\n  precision = (confirmed + ½ partial) / verified claims · n < {MIN_N} = too little data\n")
+
+
+def for_orchestrator(project):
+    s, runs = collect(project)
+    lines = []
+    for a in sorted(s):
+        d = s.get(a)
+        if not d:
+            continue
+        n, r = rate(d)
+        quota = f", {d['quota']} quota" if d['quota'] else ""
+        if n == 0:
+            lines.append(f"- {a}: {d['tasks']} tasks, {d['failed']} failed{quota}, 0 verified claims")
+        else:
+            tag = "" if n >= MIN_N else " — small n, use the profile"
+            lines.append(f"- {a}: precision {r:.0%} (n={n}: {d['confirmed']} conf, {d['rejected']} rej, "
+                         f"{d['partial']} part), {d['tasks']} tasks, {d['failed']} failed{quota}{tag}")
+    if not lines:
+        print(f"No previous runs for {project} — use the profile.")
+    else:
+        print(f"History for {project} ({len(runs)} runs):")
+        print("\n".join(lines))
+
+
+def valid_project(p):
+    """A project is a plain directory name under ~/.ai-runs: no '', '.', '..', '/' (`.hidden` is a valid name)."""
+    return bool(p) and p not in (".", "..") and "/" not in p
+
+
+def main(argv):
+    if argv[:1] in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        return 0
+    orch = argv[:1] == ["--for-orchestrator"]
+    rest = argv[1:] if orch else argv
+    if orch and not rest:
+        print("usage: ai-stats --for-orchestrator <project>", file=sys.stderr)
+        return 2
+    if len(rest) > 1:  # `ai stats a b` used to show `a` and drop `b` without a word
+        print("ai-stats: one project only (see ai-stats --help)", file=sys.stderr)
+        return 2
+    project = rest[0] if rest else None
+    if project is not None and not valid_project(project):
+        print("ai-stats: project = directory name under ~/.ai-runs (not empty, not a path)", file=sys.stderr)
+        return 2
+    if orch:
+        for_orchestrator(project)
+    else:
+        human(project)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

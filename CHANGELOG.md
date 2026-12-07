@@ -1,0 +1,40 @@
+# Changelog
+
+## 0.44.0 — 2026-12-07
+
+- Generalize the memory API configuration, retaining deprecated environment fallbacks.
+- Sanitize the public tree and enforce hygiene checks in Forgejo and GitHub CI.
+- Remove private documentation and untrack local task notes.
+- Rollback: revert the 0.44.0 patch; no data migration is required.
+
+## 0.43.0 — 2026-12-07
+
+- Make ai-tiers English-only: translate CLI output, worker and orchestrator prompts, profiles, roles, and neutral theme names; retain Romanian role and theme aliases and readers for legacy verdicts, interrupted tasks, and conclusion files. Summarize Claude and Codex authentication without exposing account identifiers. Use `AI_TIERS_PROJECTS_ROOT` with a deprecated legacy root variable fallback. Includes README quickstart, LICENSE (MIT), AGENTS.md and the public-tree hygiene check.
+- Finish migration review fixes: document sandbox defaults and isolated writes, accept English team shortcuts, preserve configured project roots with empty legacy overrides, and keep capture output opt-in at an explicit path. Add Codex login privacy and empty-root regressions; match whole worker identifiers in prompt checks to avoid temporary-path collisions.
+- Rollback: revert the 0.43.0 patch; legacy run readers preserve compatibility.
+
+## [0.42.0] — 2026-12-07
+
+- Remove personal endpoints and optional integration defaults from the public core.
+- Enable worker sandbox mode by default and report its source.
+- Add Python-based `ai doctor`, safe `ai init`, and `ai team` entry points.
+- Return failing doctor status codes and make attention fixtures independent of inherited layout.
+- Reject symlinked init paths, unsupported doctor URLs and unknown workers; validate optional login and memory API configuration.
+- Load team env_file before dispatch and cover clean-home defaults with regression tests.
+- Rollback: revert this patch; no user configuration is overwritten.
+
+## [0.41.0] — 2026-12-07
+
+### Changed
+- Add validated TOML configuration, environment overrides, and extra role directories.
+- Add bounded team-finished and verdict-recorded hooks. Memory persistence now requires explicit opt-in.
+- Preserve sandbox and launcher Qwen fallbacks. Self-improve is now opt-in; the verdict-recorded hook replaces the implicit adapter.
+- Preserve explicit AI_SELF_IMPROVE and AI_SELF_IMPROVE_TIMEOUT across existing tmux servers.
+
+### Tests
+- Add isolated configuration and connector regression tests to CI.
+
+### Rollback
+- Revert the 0.41.0 patch. No data migration is required.
+
+Earlier history is not part of the public repository.

@@ -1,0 +1,6 @@
+#!/bin/bash
+# ai-wait — report completed team tasks once, without stopping their workers.
+if [ "${1:-}" = --help ]; then echo 'Usage: ai-wait any|all [--checkin SEC] [AGENT...]'; exit 0; fi
+set -uo pipefail
+BIN="$(dirname "$(readlink -f "$0")")"
+exec python3 -I "$BIN/../share/ai-background.py" wait "$@"

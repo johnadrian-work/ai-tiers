@@ -1,0 +1,28 @@
+[package]
+name = "aix"
+version = "0.13.2"
+edition = "2021"
+description = "ai-tiers extension: history, todo, search, status — utility belt around `ai` launcher"
+license = "MIT"
+
+[[bin]]
+name = "aix"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+rusqlite = { version = "0.31", features = ["bundled"] }
+reqwest = { version = "0.12", features = ["json", "blocking", "rustls-tls"], default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+colored = "2"
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+urlencoding = "2"
+hostname = "0.4"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

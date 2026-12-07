@@ -1,0 +1,385 @@
+#!/bin/bash
+# AI Tiers launcher — ai-tiers multi-CLI orchestrator
+# T1 claude (subscription CLI), T2 antigravity (Google Antigravity CLI, subscription),
+# T3/T3+/T4/T4+/T5/T5+ via opencode TUI (DeepSeek + GPT-5 cloud, Qwen local),
+# (T6 Kimi K2.6 free was removed in 0.21.3: OpenRouter dropped the :free slug, 404.)
+# T7 Mistral Devstral 2 — specialized agentic coding via OpenRouter (opencode TUI),
+# T8 OpenAI Codex CLI (native, ChatGPT subscription — not OpenRouter, not metered).
+# T9 Qwen Code CLI (native) on the local Qwen server — local, $0, requires a reachable endpoint.
+# NOTE: T2 was gemini-cli — Google is sunsetting it in favour of Antigravity (`agy`).
+#       `ai gemini` is kept as a hidden fallback while gemini-cli still works.
+# Usage:
+#   ai                         project picker (fzf) → tier menu → launch in project
+#   ai claude / antigravity / deepseek / deepseek-pro / qwen / qwen-power / mistral / codex / qwen-code
+#   ai status                  health check (= tswitch)
+# Picker only on bare `ai`; direct tier args launch in the current cwd as before.
+# Any other first argument is an error (rc 2) — it used to fall through into the menu.
+
+case "${1:-}" in
+  doctor|init) exec python3 -I "$(dirname "$(readlink -f "$0")")/../share/setup.py" "$@" ;;
+esac
+
+# shellcheck source=../share/config.sh
+. "$(dirname "$(readlink -f "$0")")/../share/config.sh" || exit 2
+ai_load_config || exit 2
+
+# Optional provider and memory keys — exported to every agent we launch.
+# Braces, not `&&`: a .env whose last line fails must not leave `allexport` on for the rest of this script.
+# shellcheck source=/dev/null
+[ -n "$AI_ENV_FILE" ] && [ -f "$AI_ENV_FILE" ] && { set -a; source "$AI_ENV_FILE"; set +a; }
+
+if [ "${1:-}" = team ]; then
+  shift
+  exec "$(dirname "$(readlink -f "$0")")/ai-team" "$@"
+fi
+
+# --- aix session recording (best-effort, never blocks) ---
+AIX="${HOME}/.local/bin/aix"
+SESSION_ID="$(date +%s)_$$_${RANDOM}"
+# `tty` without a terminal prints "not a tty" AND fails: `|| echo` appended a second line to that text
+SESSION_TTY="$(tty 2>/dev/null)" || SESSION_TTY=unknown
+
+# Ecosystem root — every agent's memory/context scope is keyed off its cwd, so
+# the project picker (interactive entry) cd's here-relative before launch.
+ROOT="${AI_TIERS_PROJECTS_ROOT:-${CULTERIO_ROOT:-$HOME}}"
+
+# Fetch OpenRouter balance at start for T3/T5 cost diff at end (3s timeout, silent on fail)
+fetch_start_balance() {
+  [ -z "$OPENROUTER_API_KEY" ] && return 1
+  curl -sf --max-time 3 -H "Authorization: Bearer $OPENROUTER_API_KEY" \
+    https://openrouter.ai/api/v1/credits 2>/dev/null | \
+    python3 -I -c "import json,sys; d=json.load(sys.stdin)['data']; print(d['total_credits']-d['total_usage'])" 2>/dev/null
+}
+
+record_session() {
+  local tier="$1" agent="$2"
+  local bal_arg=""
+  # Capture start balance for paid OpenRouter cloud tiers (T3/T5/T7)
+  if [[ "$tier" == T3* || "$tier" == T5* || "$tier" == T7* ]]; then
+    local bal
+    bal="$(fetch_start_balance)"
+    [ -n "$bal" ] && bal_arg="--start-balance $bal"
+  fi
+  [ -x "$AIX" ] && "$AIX" session start \
+    --id "$SESSION_ID" \
+    --tier "$tier" \
+    --agent "$agent" \
+    --cwd "$PWD" \
+    --tty "$SESSION_TTY" \
+    --pid "$$" \
+    $bal_arg \
+    >/dev/null 2>&1 || true
+}
+
+# Install EXIT trap to close session with summary when agent exits.
+# Best-effort: silent failure, never blocks. Replaces previous reliance on
+# next-launch backfill (which gave fake durations).
+install_session_trap() {
+  # EXIT only: with INT and TERM on the same handler the session was closed twice (once from the signal, once
+  # at exit) and the summary printed twice. The signals get a no-op handler so the shell lives to its EXIT
+  # trap; the agent is the foreground child, it receives Ctrl-C itself and its exit code stays ours (0.25.4).
+  trap '[ -x "$AIX" ] && "$AIX" session end "$SESSION_ID" --summary 2>&1 || true' EXIT
+  trap : INT TERM
+}
+
+# --- ANSI palette ---
+NC='\033[0m'
+BOLD='\033[1m'
+DIM='\033[2m'
+WHITE='\033[1;37m'
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+CYAN='\033[0;36m'
+YELLOW='\033[1;33m'
+MAGENTA='\033[0;35m'
+ORANGE='\033[38;5;208m'
+PURPLE='\033[38;5;141m'
+BLUE='\033[38;5;39m'
+INDIGO='\033[38;5;33m'
+MISTRAL='\033[38;5;202m' # mistral orange — coding tier
+CODEX='\033[38;5;36m'   # openai teal — native subscription CLI
+QWENCODE='\033[38;5;99m' # qwen violet — native CLI on local server
+BANNER='\033[38;5;87m'  # bright cyan
+RULE='\033[38;5;240m'   # dim grey
+
+# --- Status probes ---
+check_claude()   { command -v claude   >/dev/null && echo "OK" || echo "MISSING"; }
+check_opencode() { command -v opencode >/dev/null && echo "OK" || echo "MISSING"; }
+# Antigravity (agy): MISSING if no binary, NO LOGIN if installed but not authenticated,
+# else OK. Login state inferred from the appDataDir token store (~/.gemini/antigravity-cli).
+check_antigravity() {
+  command -v agy >/dev/null || { echo "MISSING"; return; }
+  if [ -s "$HOME/.gemini/antigravity-cli/oauth_creds.json" ] || \
+     [ -s "$HOME/.antigravitycli/oauth_creds.json" ]; then
+    echo "OK"
+  else
+    echo "NO LOGIN"
+  fi
+}
+check_deepseek() {
+  local r
+  r=$(curl -sf --max-time 3 -H "Authorization: Bearer $OPENROUTER_API_KEY" \
+    https://openrouter.ai/api/v1/credits 2>/dev/null)
+  if [ -n "$r" ]; then
+    echo "$r" | python3 -I -c "
+import json, sys
+d = json.load(sys.stdin)['data']
+left = d['total_credits'] - d['total_usage']
+print(f\"\${left:.2f}\" if left > 0 else 'NO CREDIT')
+" 2>/dev/null || echo "DOWN"   # unexpected JSON → red pill, not an empty one
+  else
+    echo "DOWN"
+  fi
+}
+# Codex (native OpenAI CLI): MISSING if no binary, NO LOGIN if installed but the
+# credential store is empty/absent, else OK. Same local-only pattern as
+# check_antigravity — no network probe, so the menu stays instant.
+# Auth lives in ~/.codex/auth.json (ChatGPT OAuth tokens, or OPENAI_API_KEY).
+check_codex() {
+  command -v codex >/dev/null || { echo "MISSING"; return; }
+  [ -s "${CODEX_HOME:-$HOME/.codex}/auth.json" ] && echo "OK" || echo "NO LOGIN"
+}
+# Qwen Code (T9): MISSING if no binary, DOWN if the local Qwen server doesn't
+# answer (endpoint unreachable), else OK. One 2s probe, like check_qwen.
+QWENCODE_URL="${QWEN_LOCAL_URL:-}"
+QWENCODE_MODEL="${QWEN_LOCAL_MODEL:-qwen-35b-agent}"
+check_qwencode_server() { [ -n "$QWENCODE_URL" ] || { echo "not configured; set [qwen] url"; return; }; curl -sf --max-time 2 "$QWENCODE_URL/models" >/dev/null 2>&1 && echo "OK" || echo "DOWN"; }
+check_qwencode() {
+  command -v qwen >/dev/null || { echo "MISSING"; return; }
+  check_qwencode_server
+}
+check_qwen() {
+  local tags n
+  if tags=$(curl -sf --max-time 2 http://localhost:11434/api/tags 2>/dev/null); then
+    n=$(echo "$tags" | python3 -I -c "import json,sys;print(len(json.load(sys.stdin)['models']))" 2>/dev/null)
+    echo "$n models"
+  else
+    echo "DOWN"
+  fi
+}
+
+# Render "● STATUS" with green dot if up, red if down/missing; empty if blank.
+pill() {
+  local s="$1"
+  if [ -z "$s" ]; then
+    printf ""
+  elif [[ "$s" == "DOWN" || "$s" == "MISSING" || "$s" == "NO LOGIN" || "$s" == "NO CREDIT" ]]; then
+    printf "${RED}●${NC} ${DIM}%s${NC}" "$s"
+  elif [[ "$s" == "not configured"* ]]; then
+    printf "${DIM}● %s${NC}" "$s"
+  else
+    printf "${GREEN}●${NC} ${DIM}%s${NC}" "$s"
+  fi
+}
+
+# Render a tier row: badge + name + desc + pill
+row() {
+  local badge_color="$1" badge="$2" name="$3" desc="$4" status="$5"
+  printf "   ${badge_color}${BOLD}%-5s${NC}  ${WHITE}%-13s${NC} ${DIM}%-26s${NC} %b\n" \
+    "$badge" "$name" "$desc" "$(pill "$status")"
+}
+
+# --- Launchers (record session, install trap, run in foreground so trap fires on exit) ---
+# NOTE: replaced `exec` with foreground run so the EXIT trap can close the session
+# and print the end-of-session summary. Cost: one extra bash process alive while
+# the agent runs (negligible). Benefit: real durations + T3 cost diff + clean DB.
+# Each launcher ends with `exit $?` — it is the terminal step of both entry paths
+# (direct dispatch and the interactive menu). Without it, control fell out of the
+# `case` and redrew the tier menu after the agent quit, and every invocation
+# returned 0 regardless of what the agent exited with.
+launch_claude()       { record_session T1  claude;      install_session_trap; claude "$@"; exit $?; }
+launch_antigravity()  { record_session T2  antigravity; install_session_trap; agy "$@"; exit $?; }
+launch_gemini()       { record_session T2g gemini;      install_session_trap; gemini "$@"; exit $?; }  # hidden fallback
+launch_deepseek()     { record_session T3  opencode; install_session_trap; opencode -m openrouter/deepseek/deepseek-v4-flash "$@"; exit $?; }
+launch_deepseek_pro() { record_session T3+ opencode; install_session_trap; opencode -m openrouter/deepseek/deepseek-v4-pro "$@"; exit $?; }
+launch_qwen()         { record_session T4  opencode; install_session_trap; opencode -m ollama/qwen2.5-coder:14b "$@"; exit $?; }
+# T4+ = the 35B on the local Qwen server (same model as T9), in opencode; not in the local Ollama
+launch_qwen_power() {
+  [ "$(check_qwencode_server)" = OK ] || { printf "${RED}T4+:${NC} local Qwen server is not responding (%s) — endpoint unreachable\n" "$QWENCODE_URL" >&2; exit 1; }
+  record_session T4+ opencode; install_session_trap; opencode -m "llamaswap/$QWENCODE_MODEL" "$@"; exit $?
+}
+launch_chatgpt()      { record_session T5  opencode; install_session_trap; opencode -m openrouter/openai/gpt-5 "$@"; exit $?; }
+launch_chatgpt_pro()  { record_session T5+ opencode; install_session_trap; opencode -m openrouter/openai/gpt-5-pro "$@"; exit $?; }
+launch_mistral()      { record_session T7  opencode; install_session_trap; opencode -m openrouter/mistralai/devstral-2512 "$@"; exit $?; }
+launch_codex()        { record_session T8  codex;    install_session_trap; codex "$@"; exit $?; }
+# T9: Qwen Code speaks OpenAI directly to the configured endpoint.
+# Profile qwen-35b-agent = Qwen3.6-35B-A3B MTP with -c 65536; Qwen Code's system prompt alone is ~13.7k tokens.
+launch_qwencode() {
+  [ "$(check_qwencode)" = "OK" ] || { echo "T9: qwen missing or local Qwen server down ($QWENCODE_URL)" >&2; exit 1; }
+  record_session T9 qwen-code; install_session_trap
+  OPENAI_BASE_URL="$QWENCODE_URL" OPENAI_API_KEY=local OPENAI_MODEL="$QWENCODE_MODEL" qwen --auth-type openai "$@"; exit $?
+}
+
+# --- Project picker (interactive entry only) ---
+# Memory/context scope follows cwd: start an agent from the home directory and every
+# project's crumbs land in ONE root scope (bloated MEMORY.md). Pick a project
+# first → cd into it → the chosen agent runs there → clean per-project scope.
+# Dynamic git scan (recent first, like /morning) — no hardcoded list. Esc, no
+# fzf, or picking "root" = stay in current dir. Direct `ai claude` is untouched.
+pick_project() {
+  command -v fzf >/dev/null 2>&1 || return 0   # no fzf → silent no-op, keep cwd
+  local pick path
+  pick=$(
+    {
+      printf '·  root (cross-project, stay in cwd)\t%s\n' "$PWD"
+      for d in "$ROOT"/*/; do
+        top=$(git -C "$d" rev-parse --show-toplevel 2>/dev/null) || continue
+        [ "$top" = "$(realpath "$d")" ] || continue          # skip subdir false-positives
+        ct=$(git -C "$d" log -1 --format='%ct' 2>/dev/null); [ -z "$ct" ] && continue
+        cr=$(git -C "$d" log -1 --format='%cr' 2>/dev/null)
+        br=$(git -C "$d" branch --show-current 2>/dev/null)
+        wip=''; [ -n "$(git -C "$d" status --porcelain 2>/dev/null | head -1)" ] && wip=' ⚠WIP'
+        printf '%s\t%-24s %s%s [%s]\t%s\n' "$ct" "$(basename "$d")" "$cr" "$wip" "$br" "${d%/}"
+      done | sort -rn | cut -f2-
+    } | fzf --delimiter='\t' --with-nth=1 --prompt='ai-tiers · project > ' \
+            --height=45% --reverse --header='Enter=pick · Esc=stay in cwd'
+  ) || return 0
+  [ -z "$pick" ] && return 0
+  path=$(printf '%s' "$pick" | awk -F'\t' '{print $NF}')
+  # a pick we cannot enter must stop the launch, not start the agent in the old cwd
+  cd "$path" 2>/dev/null || { printf "   ${RED}●${NC} inaccessible project: %s\n" "$path" >&2; return 1; }
+  printf "   ${CYAN}▸${NC} ${DIM}%s${NC}\n" "$PWD"
+}
+
+# --- Direct dispatch ---
+# VERSION lives next to bin/ in the repo; ~/.local/bin/ai is a symlink, so resolve it.
+AI_VERSION=$(cat "$(dirname "$(readlink -f "$0")")/../VERSION" 2>/dev/null || echo "?")
+
+case "$1" in
+  claude|c|1)            shift; launch_claude       "$@" ;;
+  antigravity|agy|2)     shift; launch_antigravity  "$@" ;;
+  gemini|g)              shift; launch_gemini       "$@" ;;  # hidden fallback (sunset)
+  deepseek|ds|d|3)       shift; launch_deepseek     "$@" ;;
+  deepseek-pro|dsp|dp)   shift; launch_deepseek_pro "$@" ;;
+  qwen|q|4)              shift; launch_qwen         "$@" ;;
+  qwen-power|qp|power)   shift; launch_qwen_power   "$@" ;;
+  chatgpt|gpt|cg|5)      shift; launch_chatgpt      "$@" ;;
+  chatgpt-pro|gpt-pro|cgp|5p) shift; launch_chatgpt_pro "$@" ;;
+  mistral|devstral|m|7)  shift; launch_mistral      "$@" ;;
+  codex|cx|x|8)          shift; launch_codex        "$@" ;;
+  qwen-code|qc|9)        shift; launch_qwencode     "$@" ;;
+  status|s|--status)     tswitch; exit 0 ;;
+  stats|st)              shift; exec "$(dirname "$(readlink -f "$0")")/ai-stats" "$@" ;;
+  version|-v|--version)  echo "ai-tiers $AI_VERSION"; exit 0 ;;
+  tokens|tok|usage)
+    # Token hygiene. Per-project T1 Claude usage = `aix tokens`; global across
+    # ALL CLIs (claude + opencode tiers + codex/gemini) = ccusage via npx.
+    shift
+    "$AIX" tokens --by-project 2>/dev/null || true
+    printf "   ${CYAN}▸${NC} ${DIM}global (all CLIs) via ccusage:${NC}\n\n"
+    if command -v npx >/dev/null 2>&1; then
+      npx -y ccusage@latest "$@"
+    else
+      printf "   ${RED}●${NC} ${DIM}npx not found — install node for ccusage global view${NC}\n"
+    fi
+    exit 0 ;;
+  -h|--help|help)
+    cat <<'EOF'
+Usage: ai [MODEL] [args...]
+       ai doctor [--json] | ai init [--non-interactive] | ai team [dir]
+
+Models:
+  claude          T1 — Anthropic Claude Pro Max (native CLI)
+  antigravity     T2 — Google Antigravity (native CLI, agy)
+  deepseek        T3 — DeepSeek V4 Flash via OpenRouter (opencode TUI)
+  deepseek-pro    T3+ — DeepSeek V4 Pro (opencode TUI, 3x cost)
+  qwen            T4 — qwen2.5-coder:14b local Ollama (opencode TUI, fast)
+  qwen-power      T4+ — Qwen 35B on local Qwen server (opencode TUI, $0, endpoint must be reachable)
+  chatgpt         T5 — OpenAI GPT-5 via OpenRouter (opencode TUI)
+  chatgpt-pro     T5+ — OpenAI GPT-5 Pro (opencode TUI)
+  mistral         T7 — Mistral Devstral 2 — agentic coding via OpenRouter (opencode TUI)
+  codex           T8 — OpenAI Codex CLI (native, ChatGPT subscription — unmetered)
+  qwen-code       T9 — Qwen Code CLI (native) on local Qwen server, Qwen 35B 64k ctx ($0)
+
+Shortcuts: c=claude, agy=antigravity, ds/d=deepseek, dsp/dp=deepseek-pro,
+           q=qwen, qp/power=qwen-power, cg/gpt=chatgpt, cgp/gpt-pro=chatgpt-pro,
+           m/devstral=mistral, cx/x=codex, qc=qwen-code
+Numbers also work: 1/2/3/4/5/7/8/9 = claude/antigravity/deepseek/qwen/chatgpt/mistral/codex/qwen-code; 5p = chatgpt-pro
+(6 was Kimi K2.6 free — removed in 0.21.3, OpenRouter no longer serves the :free slug.)
+Hidden fallback: `ai gemini` / `ai g` still launches the (sunset) gemini-cli.
+
+Other:
+  status, s       Show all tier status (= tswitch); also --status
+  stats [project] Team: worker precision (codex/agy/qwen), from verdicts; also st
+  version, -v     Show ai-tiers version; also --version
+  tokens, tok     Token usage — per-project T1 (aix) + global all-CLI (ccusage); also usage
+  help, -h        This text; also --help
+  No args         Project picker, then [s]olo / [t]eam (claude orchestrates codex/agy/qwen
+                  in tmux — see docs/TEAM_MODE.md)
+
+Examples:
+  ai                          # menu
+  ai claude file.py           # T1 claude with file arg
+  ai antigravity              # T2 Google Antigravity (agy)
+  ai deepseek                 # T3 opencode + DeepSeek V4 Flash
+  ai qwen-power               # T4+ opencode + Qwen 35B on local Qwen server
+  ai mistral                  # T7 opencode + Mistral Devstral 2 (coding)
+  ai codex                    # T8 OpenAI Codex CLI native (ChatGPT sub)
+  ai codex exec "..."         # args pass through to codex verbatim
+  ai qwen-code                # T9 Qwen Code on local Qwen server (endpoint must be reachable)
+EOF
+    exit 0 ;;
+  "") ;;   # bare `ai` → interactive menu below
+  *) printf "ai: unknown argument '%s' — see ai --help\n" "$1" >&2; exit 2 ;;
+esac
+
+# --- Interactive menu (bare `ai`; every other argument was handled or rejected above) ---
+# Project first (cd into it), then the tier menu launches the agent there.
+echo ""
+printf "   ${BANNER}${BOLD}ai-tiers${NC}  ${DIM}v%s${NC}\n" "$AI_VERSION"
+pick_project || exit 1
+
+# Team mode: claude orchestrates codex/agy/qwen in tmux panes.
+printf "   ${CYAN}▸${NC} mode ${DIM}[s]olo / [t]eam${NC} (enter=solo): "
+read -r mode
+[[ "$mode" =~ ^[tTeE] ]] && exec "$(dirname "$(readlink -f "$0")")/ai-team" "$PWD"
+
+# Probe statuses once (sequential; the three network probes make the menu take ~4 s)
+s_claude=$(check_claude)
+s_antigravity=$(check_antigravity)
+s_deepseek=$(check_deepseek)
+s_qwen=$(check_qwen)
+s_codex=$(check_codex)
+s_qwencode=$(check_qwencode)
+s_qwenpc=$(check_qwencode_server)
+s_opencode=$(check_opencode)
+
+# Decorate DeepSeek balance with $ sign if numeric
+if [[ "$s_deepseek" =~ ^[0-9] ]]; then
+  s_deepseek="\$${s_deepseek}"
+fi
+
+printf "   ${RULE}────────────────────────────────────────${NC}\n"
+row "$GREEN"   "[T1]"   "claude"       "Anthropic Pro Max"          "$s_claude"
+row "$CYAN"    "[T2]"   "antigravity"  "Google Antigravity"         "$s_antigravity"
+row "$YELLOW"  "[T3]"   "deepseek"     "DeepSeek V4 Flash"          "$s_deepseek"
+row "$ORANGE"  "[T3+]"  "deepseek-pro" "DeepSeek V4 Pro (3x cost)"  ""
+row "$MAGENTA" "[T4]"   "qwen"         "Qwen 14B local"             "$s_qwen"
+row "$PURPLE"  "[T4+]"  "qwen-power"   "Qwen 35B · local Qwen server"   "$s_qwenpc"
+row "$BLUE"    "[T5]"   "chatgpt"      "OpenAI GPT-5"               "$s_deepseek"
+row "$INDIGO"  "[T5+]"  "chatgpt-pro"  "OpenAI GPT-5 Pro"           ""
+row "$MISTRAL" "[T7]"   "mistral"      "Devstral 2 — coding"        "$s_deepseek"
+row "$CODEX"   "[T8]"   "codex"        "OpenAI Codex (ChatGPT sub)" "$s_codex"
+row "$QWENCODE" "[T9]"  "qwen-code"    "Qwen Code · local Qwen server (\$0)" "$s_qwencode"
+printf "   ${RULE}────────────────────────────────────────${NC}\n"
+printf "   ${DIM}opencode:${NC} %b   ${DIM}quit:${NC} exit/enter\n" "$(pill "$s_opencode")"
+echo ""
+printf "   ${CYAN}▸${NC} choose ${DIM}[c/agy/d/dp/q/qp/cg/cgp/m/cx/qc]${NC}: "
+read -r choice   # -r: a backslash must not join the next line into the choice
+
+case "$choice" in
+  claude|c|1)            launch_claude ;;
+  antigravity|agy|2)     launch_antigravity ;;
+  gemini|g)              launch_gemini ;;
+  deepseek|ds|d|3)       launch_deepseek ;;
+  deepseek-pro|dsp|dp)   launch_deepseek_pro ;;
+  qwen|q|4)              launch_qwen ;;
+  qwen-power|qp|power)   launch_qwen_power ;;
+  chatgpt|gpt|cg|5)      launch_chatgpt ;;
+  chatgpt-pro|gpt-pro|cgp|5p) launch_chatgpt_pro ;;
+  mistral|devstral|m|7)  launch_mistral ;;
+  codex|cx|x|8)          launch_codex ;;
+  qwen-code|qc|9)        launch_qwencode ;;
+  quit|exit|"")          exit 0 ;;
+  *) printf "${RED}Invalid choice:${NC} %s\n" "$choice"; exit 1 ;;
+esac

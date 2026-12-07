@@ -1,0 +1,650 @@
+#!/bin/bash
+# ai-team — team mode for `ai`: claude orchestrates, codex/agy/qwen work, the user watches.
+#
+# Presets: plan-top (BRIEF then PLAN above CLAUDE | TEAM + DETAIL), classic, focus.
+# AI_LAYOUT selects the preset; classic preserves the previous five-pane geometry.
+#
+# Usage: ai-team [project_dir]   (default: cwd; normally called from bare `ai`)
+# Every run is kept in ~/.ai-runs/<project>/<timestamp>/ : brief.md, team.env,
+# <agent>.log, <agent>.last.md, conclusion.md — outside the repo, never committed.
+
+set -uo pipefail
+# shellcheck source=../share/config.sh
+. "$(dirname "$(readlink -f "$0")")/../share/config.sh" || exit 2
+ai_load_config || exit 2
+
+case "${AI_SANDBOX-1}" in 0|1) ;; *) echo "ai-team: AI_SANDBOX must be 0 or 1" >&2; exit 2 ;; esac
+# shellcheck source=../share/agents.sh
+. "$(dirname "$(readlink -f "$0")")/../share/agents.sh" || exit 2
+
+# every path that lands in a generated script or a tmux pane command goes through %q:
+# a project dir named $(...) must stay a name, never run
+q() { printf '%q' "$1"; }
+
+BIN="$(dirname "$(readlink -f "$0")")"
+project="$(realpath "${1:-$PWD}")"
+name="$(basename "$project")"
+# the name becomes the run dir, and the run dir is in every pane command and in the resize hook. A control
+# character in it (tab, newline) is written by %q as $'…', which the /bin/sh behind tmux `run-shell` does not
+# read: the hook returned 127 and the heights were never recomputed (0.25.5). The project path itself is untouched.
+# A changed name gets a checksum of the original: `cu<TAB>tab` and a real `cu-tab` must not share a run dir,
+# or ai-stats would add up the history of two projects.
+clean="${name//[[:cntrl:]]/-}"
+[ "$clean" = "$name" ] || name="$clean-$(printf '%s' "$name" | cksum | cut -d' ' -f1)"
+# `/` has no name: the run dir would land directly in ~/.ai-runs/<timestamp> and ai-stats rejects the project
+[ "$name" = / ] && { echo "ai-team: cannot start a team at / — enter a project directory" >&2; exit 1; }
+
+NC='\033[0m'; DIM='\033[2m'; BOLD='\033[1m'; CYAN='\033[0;36m'; RED='\033[0;31m'; GREEN='\033[0;32m'
+
+command -v tmux >/dev/null || { echo "ai-team: tmux missing (sudo apt install tmux)" >&2; exit 1; }
+command -v claude >/dev/null || { echo "ai-team: claude missing" >&2; exit 1; }
+
+# --- 1. workers + why one is unusable right now (local probes, instant) ---
+
+declare -A why desc
+desc[codex]="OpenAI Codex"; desc[agy]="Google Antigravity"; desc[qwen]="Qwen 35B · local Qwen server"
+command -v codex >/dev/null || why[codex]="not installed"
+[ -z "${why[codex]:-}" ] && [ ! -s "${CODEX_HOME:-$HOME/.codex}/auth.json" ] && why[codex]="not logged in"
+command -v agy >/dev/null || why[agy]="not installed"
+[ -z "${why[agy]:-}" ] && [ ! -s "$HOME/.gemini/antigravity-cli/oauth_creds.json" ] && \
+  [ ! -s "$HOME/.antigravitycli/oauth_creds.json" ] && why[agy]="not logged in"
+command -v qwen >/dev/null || why[qwen]="not installed"
+[ -n "${QWEN_LOCAL_URL:-}" ] && [ -z "${why[qwen]:-}" ] && ! curl -sf --max-time 2 "${QWEN_LOCAL_URL:-}/models" \
+  >/dev/null 2>&1 && why[qwen]="endpoint unreachable"
+
+[ -n "${QWEN_LOCAL_URL:-}" ] || why[qwen]="not configured; set [qwen] url"
+
+for a in "${AGENTS[@]}"; do
+  [[ "$a" == w* ]] || continue
+  desc[$a]="Claude headless · model per task"
+  command -v claude >/dev/null || why[$a]="not installed"
+done
+
+printf '\n   %bTEAM%b %b· %s%b\n' "$BOLD" "$NC" "$DIM" "$name" "$NC"
+
+# --- 2. pick workers: checklist [x]/[ ], available ones pre-checked ---
+declare -A on
+for a in "${AGENTS[@]}"; do [ -z "${why[$a]:-}" ] && on[$a]=1 || on[$a]=0; done
+for a in "${AGENTS[@]}"; do
+  [[ " ${AI_WORKERS} " == *" $a "* ]] || on[$a]=0
+done
+lines=$(( ${#AGENTS[@]} + 2 ))
+draw() {
+  printf '   %bclaude always orchestrates · workers:%b\n' "$DIM" "$NC"
+  local i=1 a
+  for a in "${AGENTS[@]}"; do
+    if [ -n "${why[$a]:-}" ]; then
+      printf '   %b[-] %s  %-6s %-20s (%s)%b\n' "$DIM" "$i" "$a" "${desc[$a]}" "${why[$a]}" "$NC"
+    elif [ "${on[$a]}" = 1 ]; then
+      printf '   %b[x]%b %s  %b%-6s%b %b%s%b\n' "$GREEN" "$NC" "$i" "$BOLD" "$a" "$NC" "$DIM" "${desc[$a]}" "$NC"
+    else
+      printf '   [ ] %s  %-6s %b%s%b\n' "$i" "$a" "$DIM" "${desc[$a]}" "$NC"
+    fi
+    i=$((i+1))
+  done
+  printf '   %b▸%b number = toggle · Enter = continue: ' "$CYAN" "$NC"
+}
+draw
+while IFS= read -rsn1 k && [ -n "$k" ]; do
+  # arrows / F-keys / Delete arrive as ESC + 2..6 bytes: drain the whole sequence, or a digit in it toggles
+  # an agent (Delete = ESC[3~; a fixed `read -n4` still left the `2` of Shift+F5 = ESC[15;2~ in the loop)
+  [ "$k" = $'\e' ] && { while read -rsn1 -t 0.02 _; do :; done; continue; }
+  if [[ "$k" =~ ^[1-9]$ ]] && [ "$k" -le ${#AGENTS[@]} ]; then
+    a=${AGENTS[$((k-1))]}
+    [ -z "${why[$a]:-}" ] && on[$a]=$(( 1 - on[$a] ))
+  fi
+  printf '\r\033[%sA\033[J' "$((lines - 1))"   # back to the list top, redraw in place
+  draw
+done
+echo
+team=()
+for a in "${AGENTS[@]}"; do [ "${on[$a]}" = 1 ] && team+=("$a"); done
+if [ ${#team[@]} -eq 0 ]; then
+  printf '   %bno workers selected → starting claude solo%b\n' "$DIM" "$NC"
+  cd "$project" && exec claude
+fi
+
+# --- 3. roles: auto (claude decides from brief + profile + track record) or manual ---
+# One file per role in share/roles/NN-<slug>.md: line 1 = the label shown here and stored in team.env,
+# line 3+ = the instructions ai-task prepends to the agent's first task (Herdr "templates", 2026-11-01).
+ROLES=()
+mapfile -d '' -t ROLE_FILES < <(ai_role_files)
+for f in "${ROLE_FILES[@]}"; do ROLES+=("$(head -1 "$f")"); done
+[ ${#ROLES[@]} -gt 0 ] || ROLES=("review — find bugs and risks in diff/code")   # repo without share/roles
+declare -A role
+printf '   %b▸%b roles: %b[a]uto%b — claude decides from brief and history · %b[m]anual%b (enter=auto): ' \
+  "$CYAN" "$NC" "$BOLD" "$NC" "$BOLD" "$NC"
+read -r rmode
+for a in "${team[@]}"; do
+  if [[ ! "$rmode" =~ ^[mM] ]]; then
+    role[$a]="auto"
+  elif command -v fzf >/dev/null; then
+    # --print-query: line 1 = what the user typed, line 2 = the selected role. A text that matches no role + Enter,
+    # or Esc, used to come back empty and became the first role (review) without a word (0.25.3).
+    out=$(printf '%s\n' "${ROLES[@]}" | fzf --height=30% --reverse --prompt="role $a > " --print-query \
+        --bind 'alt-enter:print-query' \
+        --header='Enter = selected role (or your text if unmatched) · Alt-Enter = your text · Esc = auto')
+    frc=$?
+    r=$(printf '%s\n' "$out" | sed -n 2p); [ -n "$r" ] || r=$(printf '%s\n' "$out" | sed -n 1p)
+    [ "$frc" -eq 130 ] && r=""   # Esc = no choice
+    role[$a]="${r:-auto}"
+  else
+    i=1; for r in "${ROLES[@]}"; do printf '   %s %s\n' "$i" "${r%% —*}"; i=$((i+1)); done
+    printf '   role for %s (number or text): ' "$a"
+    read -r r; [[ "$r" =~ ^[1-9]$ ]] && [ "$r" -le ${#ROLES[@]} ] && r="${ROLES[$((r-1))]}"
+    role[$a]="${r:-${ROLES[0]}}"
+  fi
+  role[$a]=$(ai_role_alias "${role[$a]}")
+  printf '   %b▸%b %-6s %b%s%b\n' "$CYAN" "$NC" "$a" "$DIM" "${role[$a]}" "$NC"
+done
+
+# --- helper mode: environment wins; never consume piped brief input ---
+AI_SANDBOX=${AI_SANDBOX:-1}
+AI_SANDBOX_SOURCE=${AI_SANDBOX_SOURCE:-default}
+printf '   Sandbox: %s (source: %s)\n' "$AI_SANDBOX" "$AI_SANDBOX_SOURCE"
+if [ "$AI_SANDBOX_SOURCE" = default ] && [ -t 0 ]; then
+  printf '   Worker mode: [s]andbox (default) / [f]ree: '
+  read -r helper_mode
+  [[ "$helper_mode" =~ ^[fF] ]] && AI_SANDBOX=0
+fi
+case "$AI_SANDBOX" in 0|1) ;; *) echo "ai-team: AI_SANDBOX must be 0 or 1" >&2; exit 2 ;; esac
+export AI_SANDBOX
+
+# --- 4. brief: typed + optional todos.md ---
+printf '\n   %bbrief%b %b(what to do today; empty Enter = todos.md only)%b\n' "$BOLD" "$NC" "$DIM" "$NC"
+# the prompt goes THROUGH readline (-p): printed with printf, readline did not count its 5 columns and
+# redrew a wrapped line at the wrong place on every edit (reported 2026-11-18)
+read -r -e -p '   > ' brief
+todos=""
+if [ -f "$project/todos.md" ]; then
+  printf "   include todos.md? [Y/n] "; read -r yn
+  [[ "$yn" =~ ^[nN] ]] || todos="$(cat "$project/todos.md")"
+fi
+[ -z "$brief" ] && [ -z "$todos" ] && { printf '   %bempty brief and no todos.md%b\n' "$RED" "$NC"; exit 1; }
+
+# --- 5. run dir ---
+# mkdir without -p: two starts in the same second must not share a run dir / tmux session
+ts="$(date +%Y-%m-%d-%H%M%S)"
+mkdir -p "$HOME/.ai-runs/$name" || exit 1
+i=1; base="$ts"
+until mkdir "$HOME/.ai-runs/$name/$ts" 2>/dev/null; do
+  i=$((i+1)); ts="$base-$i"; [ "$i" -gt 20 ] && { echo "ai-team: cannot create run directory" >&2; exit 1; }
+done
+run="$HOME/.ai-runs/$name/$ts"
+{
+  echo "# Brief · $name · $ts"; echo
+  [ -n "$brief" ] && printf '%s\n\n' "$brief"   # printf: `echo` ate a brief that was exactly -n / -e
+  [ -n "$todos" ] && printf '## todos.md\n\n%s\n' "$todos"
+} > "$run/brief.md"
+AI_LAYOUT=${AI_LAYOUT:-plan-top}
+case "$AI_LAYOUT" in plan-top|classic|focus) ;; *) echo "ai-team: invalid AI_LAYOUT=$AI_LAYOUT; using classic" >&2; AI_LAYOUT=classic;; esac
+export AI_LAYOUT
+printf 'AI_SANDBOX=%s\n' "$AI_SANDBOX" > "$run/team.env"
+printf 'AI_LAYOUT=%s\n' "$AI_LAYOUT" >> "$run/team.env"
+for a in "${team[@]}"; do
+  echo "$a=${role[$a]}" >> "$run/team.env"
+  printf 'AWAITING TASKS · %s\nrole: %s\n' "$a" "${role[$a]}" > "$run/$a.log"
+  echo "idle" > "$run/$a.status"
+done
+
+team_lines=""
+for a in "${team[@]}"; do
+  if [ "${role[$a]}" = auto ]; then team_lines+="- $a: AUTO role — choose it yourself"$'\n'
+  else team_lines+="- $a: ${role[$a]} (chosen by the user)"$'\n'; fi
+done
+role_slugs=""   # share/roles/NN-<slug>.md → "review, research, …" for the orchestrator's --role
+for f in "${ROLE_FILES[@]}"; do
+  [ -f "$f" ] || continue
+  sl=$(basename -- "$f" .md); role_slugs+="${role_slugs:+, }${sl#[0-9][0-9]-}"
+done
+helper_mode_text=free
+[ "${AI_SANDBOX:-1}" = 0 ] || helper_mode_text='sandboxed: no MCP, browser, network'
+pm_prompt='You are the PM and team lead. Choose the specialty (--role) and agent for each task: codex for implementation and tests, agy for web research, qwen for mechanical work. Any available worker can receive any specialty.'
+write_sandbox='free mode: --write works for any worker'
+[ "$AI_SANDBOX" = 0 ] || write_sandbox='sandbox mode: --write only for codex'
+worker_prompt=""
+worker_write=""
+worker_continue=""
+if [[ "${AI_CLAUDE_WORKERS:-0}" =~ ^[1-4]$ ]]; then
+  [ "$AI_SANDBOX" = 0 ] || write_sandbox+=' and Claude workers'
+  pm_prompt='You are the PM and team lead. Choose the specialty (--role), agent, and Claude worker model for each task. Use codex for tests, Claude workers for code and text, agy for web research, and qwen for mechanical work. Any available worker can receive any specialty.'
+  worker_prompt='Claude workers w1..wN: choose them for tasks that benefit from Claude; codex remains an implementation alternative.
+A model is required: `ai-task --model sonnet w1 "task"`. haiku = mechanical work (inventories, lists, renames, scripts); sonnet = routine implementation and review; opus = subtle code, architecture, difficult debugging.
+Start with the cheapest capable model; upgrade only after a rejected review.'
+  worker_write=' or --write --model <m> wN'
+  worker_continue='`ai-task --continue --model <m> wN "<question>"` for Claude; '
+fi
+profile="$(awk -v workers="${AI_CLAUDE_WORKERS:-0}" '
+  /<!-- claude-workers:start -->/ { hidden = workers !~ /^[1-4]$/; next }
+  /<!-- claude-workers:end -->/ { hidden = 0; next }
+  !hidden {
+    if (workers ~ /^[1-4]$/) {
+      sub(/`ai-task --write codex`/, "`ai-task --write codex` or `ai-task --write --model sonnet w1`")
+    } else {
+      sub(/, agent, and Claude worker model/, " and agent")
+      if (/^\| `ux`/) sub(/w1\.\.wN \/ sonnet/, "codex")
+      if (/^\| `frontend`|^\| `backend`/) sub(/w1\.\.wN.* \|$/, "codex |")
+      if (/^\| `marketing`/) sub(/w1\.\.wN.* \|$/, "agy |")
+      if (/^\| `docs`/) sub(/w1\.\.wN.* \|$/, "codex; qwen for mechanical work only |")
+      sub(/, w1\.\.wN \/ opus/, "")
+    }
+    print
+  }
+' "$BIN/../share/agents.md" 2>/dev/null || echo "(profile missing)")"
+track="$("$BIN/ai-stats" --for-orchestrator "$name" 2>/dev/null || echo "(ai-stats unavailable)")"
+if [[ ! "${AI_CLAUDE_WORKERS:-0}" =~ ^[1-4]$ ]]; then
+  track="$(printf '%s\n' "$track" | sed '/^[[:space:]]*- w[1-4][/:]/d')"
+  if [[ "$track" == 'History for '* ]] && ! printf '%s\n' "$track" | grep -q '^- '; then
+    track="No previous runs for $name — use the profile."
+  fi
+fi
+
+cat > "$run/orchestrator.md" <<EOF
+# TEAM mode (ai-team)
+You orchestrate a team on project $name ($project). The user watches the panels on the right.
+
+Workers run: $helper_mode_text
+Ask workers for their judgment as well as execution. Weigh alternatives supported by reasons before rejecting them.
+You coordinate: plan, delegate, request review, and integrate. Do not write code or explore the repository yourself.
+After planning, delegate tasks with ai-task --bg.
+
+$pm_prompt
+
+$worker_prompt
+Your team (analysis/review is read-only for everyone; code uses ai-task --write codex$worker_write):
+$team_lines
+Assign a task with: \`ai-task --bg <agent> "<precise task, files, and expected output>"\`
+- --bg detaches the task and acknowledges immediately; without --bg the command waits for the response.
+- Analysis/review: \`ai-task --bg [--role R] <agent> "<task>"\`, read-only for all agents.
+- Code: \`ai-task --write --bg --role implementation codex "<task>"\`; $write_sandbox.
+- --write requires the session project to be a Git repository; for another repository use AI_PROJECT=<path> ai-task --write ...
+- --write creates an isolated worktree from HEAD; uncommitted changes are NOT included.
+- The --write response contains PATCH: the diff path and branch; the worktree is removed.
+- --continue with --write is unsupported.
+- Start independent tasks with --bg, then coordinate their results.
+- \`ai-wait any --checkin 180\` waits for the first result; \`ai-wait all --checkin 180\` waits for all results.
+- You can restrict the wait: \`ai-wait any --checkin 30 codex agy\`.
+- ai-wait reports each result once: rc 0 = result reported, 3 = check-in without a result,
+  1 = nothing to wait for or report, 2 = invalid arguments. Do not restart tasks at check-in.
+- Active tasks show agent, number, duration, and running/stalled state; queued tasks have no number yet.
+- Each task is independent: agents cannot see your conversation or their previous tasks.
+- Follow up with the same agent on material already read: $worker_continue\`ai-task --continue <agent> "<question>"\`
+  (the same session, without rereading the repository; still read-only). Omit --continue for a new independent task.
+
+Workflow:
+1. Read the brief below and write a short plan; delegate repository exploration to workers.
+   Write $run/plan.md with one step per line, at most eight short steps:
+   \`- [ ] step\` pending · \`- [~] step\` in progress · \`- [x] step\` done.
+   Rewrite it when each step starts and finishes. The user sees progress live in PLAN and the bottom bar.
+2. AUTO roles: choose each role from the profile and history (history with n >= 5 overrides the profile).
+   Record each agent, role, and reason on one plan line (for example, "codex: review — precision 82% n=17 on this project").
+   Assign the role explicitly on the first task: \`ai-task --bg --role <role> <agent> "..."\`.
+   Built-in roles: $role_slugs; other text defines a custom role. The role persists for later tasks.
+   The user can change it with one word.
+3. Ask ANOTHER worker with role review/verification to check every patch and each claim you rely on.
+   Send the PATCH path and branch; request evidence from code/tests/docs, not just agreement.
+   Workers cannot confirm their own work. If no other worker is available, report the blocker.
+   Personally check conflicts between workers and medium/high risks.
+   Immediately record the required verdict:
+   \`ai-verdict <agent> <task#> <confirmed|rejected|partial> "<brief claim>" "<reviewer, task#, and method>"\`
+   The task number appears in the ai-task response as "task #N". The user sees this evidence in \`ai stats\`.
+4. Write $run/conclusion.md: findings, attribution, verified claims, recommendations, patches, and open issues.
+5. After review, show the user a short conclusion and patch list. Ask "apply? [yes/no/details]".
+   Only after yes, integrate using \`git apply --3way <patch>\` or \`git merge --squash <branch>\`.
+   Then run tests and report results. Do not write code; send corrections back to workers.
+
+## Agent profiles
+$profile
+
+## Measured history
+$track
+
+Run dir: $run
+
+$(cat "$run/brief.md")
+EOF
+
+sess="ai-${name//[^a-zA-Z0-9]/-}-${ts:11}"   # HHMMSS[-N]
+# the name carries no date and two project names can normalise to the same one: a session of that name may
+# be alive already. new-session would fail and every `-t ""` after it would hit that other session (0.25.3).
+k=1; s0="$sess"
+while tmux has-session -t "=$sess" 2>/dev/null; do k=$((k+1)); sess="$s0-$k"; done
+# claude's own state on the border/bar (0.22.0): hooks delivered with --settings, so they exist only in this
+# session. ai-claude-state writes claude.status + @st and rings the bell when claude stops for the user.
+python3 -I - "$BIN/ai-claude-state" > "$run/hooks.json" <<'PY'
+import json, shlex, sys
+cmd = shlex.quote(sys.argv[1])
+h = lambda ev: [{"hooks": [{"type": "command", "command": f"{cmd} {ev}", "timeout": 5}]}]
+hooks = {"UserPromptSubmit": h("UserPromptSubmit"), "Stop": h("Stop"), "StopFailure": h("StopFailure"),
+         "PreToolUse": [{"matcher": "Bash", **h("PreToolUse")[0]}],
+         "Notification": [{"matcher": "permission_prompt|idle_prompt", **h("Notification")[0]}]}
+print(json.dumps({"hooks": hooks}, indent=1))
+PY
+echo running > "$run/claude.status"
+cat > "$run/orchestrator.sh" <<EOF
+#!/bin/bash
+# the pane closed under claude (prefix x, kill-pane) or a TERM: the rest of the team must not stay behind as a
+# session with a brief, a plan and helpers nobody orchestrates (0.25.4)
+trap 'tmux kill-session -t $(q "$sess") 2>/dev/null; exit 129' HUP TERM
+cd $(q "$project")
+export AI_SANDBOX=$(q "${AI_SANDBOX:-1}")
+$(for key in AI_MEMORY_ENABLED AI_MEMORY_COMMAND QWEN_LOCAL_URL QWEN_LOCAL_MODEL AI_TIERS_PROJECTS_ROOT CULTERIO_ROOT AI_ROLES_DIR AI_SELF_IMPROVE AI_SELF_IMPROVE_TIMEOUT; do
+  if [[ $(declare -p "$key" 2>/dev/null) == "declare -x "* ]]; then
+    printf 'export %s=%s\n' "$key" "$(q "${!key}")"
+  fi
+done)
+export XDG_CONFIG_HOME=$(q "${XDG_CONFIG_HOME:-$HOME/.config}")
+export AI_CLAUDE_WORKERS=$(q "${AI_CLAUDE_WORKERS:-0}") AI_RUN=$(q "$run") AI_PROJECT=$(q "$project") PATH=$(q "$BIN"):"\$PATH"
+# prompt FIRST: --add-dir / --allowedTools are variadic and would swallow it
+claude "Read the TEAM mode brief and start with the plan." \\
+  -n $(q "team · $name") \\
+  --append-system-prompt-file $(q "$run/orchestrator.md") \\
+  --settings $(q "$run/hooks.json") \\
+  --add-dir $(q "$run") --allowedTools "Bash(ai-task:*)" "Bash(ai-wait:*)" "Bash(ai-verdict:*)"
+rc=\$?
+# Optional connectors never change the orchestrator's result.
+python3 -I $(q "$BIN/../share/connectors.py") $(q "$run") $(q "$name")
+# claude exited → the team is done: close worker panes and the session.
+# A crash (rc != 0) keeps the panes until Enter, so the user can read the error and what the helpers did.
+[ "\$rc" -ne 0 ] && { printf '\\nclaude exited with rc=%s — Enter closes the team session: ' "\$rc"; read -r _; }
+tmux kill-session -t $(q "$sess")
+EOF
+chmod +x "$run/orchestrator.sh"
+
+# --- 6. tmux layout, theme from share/theme.sh ("emerald", 0.26.0; quiet rules of 0.21.4 kept) ---
+# Every colour comes from share/theme.sh — none is typed here. The accent is spent in exactly two places:
+# the single-line border of the ACTIVE pane and the wordmark. Everything else is grey: labels are not bold,
+# the agent colour is only the dot before its name, states use their own colours
+# (○ idle muted · ● working run · ✓ answered ok · ✗ failed bad · ? needs you / ! approve attention).
+# 0.21.3: bold saturated labels and orange status blocks caused eye strain.
+# Labels live in the @label pane option, not pane_title: claude rewrites its own title.
+# shellcheck source=../share/theme.sh
+. "$BIN/../share/theme.sh" || { echo "ai-team: missing $BIN/../share/theme.sh (theme)" >&2; exit 1; }
+export AI_THEME   # the skin theme.sh settled on (0.30.0): every ai-pane of this run loads the same one
+: > "$run/plan.md"   # before claude starts: emptied later, it could wipe a plan claude had already written
+# a split that fails (window too short) returns no pane id, and `tmux set -t ""` / `split-window -t ""` then
+# act on the pane the user is in — in another session (0.25.4: at 5 rows PLAN's label and a helper landed there)
+no_room() { echo "ai-team: window too short for panel $1 — enlarge the terminal (run: $run)" >&2
+            tmux kill-session -t "$sess" 2>/dev/null; exit 1; }
+main=$(tmux new-session -d -e "AI_THEME=$AI_THEME" -e "AI_LAYOUT=$AI_LAYOUT" -P -F '#{pane_id}' -s "$sess" -x "$(tput cols)" -y "$(tput lines)" \
+  -n team "$(q "$run/orchestrator.sh")")   # tmux runs pane commands through sh: quote paths
+[ -n "$main" ] || { echo "ai-team: tmux could not start session $sess (run: $run)" >&2; exit 1; }
+tmux set -p -t "$main" @label "CLAUDE · orchestrator"
+tmux set -p -t "$main" @color "$T_ACC"
+tmux set -p -t "$main" @st running
+echo "$main" > "$run/claude.pane"   # ai-claude-state updates @st on this pane
+
+# Classic keeps a single truncated brief line; other presets wrap the full-width band.
+{
+  echo '#!/bin/bash'
+  printf 'ink=%q; rule=%q\n' "$(ansi "$T_INK2")" "$(ansi "$T_RULE2")"   # the theme, fixed when the run starts
+  printf 'preset=%q\n' "$AI_LAYOUT"
+  printf 'cleaner=%q\n' "$BIN/ai-pane"
+  cat <<'VIEW'
+f="$(dirname "$0")/brief.md"
+preset=${preset:-classic}
+dimensions() {
+  if [ -t 1 ] && [ -n "${TMUX_PANE:-}" ]; then
+    tmux display -p -t "$TMUX_PANE" '#{pane_width} #{pane_height}'
+  else printf '%s %s\n' "$(tput cols)" "$(tput lines)"; fi
+}
+show() { local cols rows w
+  read -r cols rows < <(dimensions)
+  cols=${cols:-80}; rows=${rows:-1}
+  w=$((cols-4)); [ "$preset" != classic ] || w=$((cols-6)); [ "$w" -lt 1 ] && w=1
+  local text; text=$(tail -n +3 "$f" | sed '/^$/d' | tr '\r\t\n' '   ' | "$cleaner" --clean)
+  [ -n "$text" ] || text="(no brief)"
+  text=$(printf '%s' "$text" | python3 -I -c 'import sys, unicodedata as u
+s=sys.stdin.read(); n=int(sys.argv[1]); rows=int(sys.argv[2])
+def width(c): return 0 if u.category(c) in ("Mn","Me","Cf","Cc") else 2 if u.east_asian_width(c) in ("W","F") else 1
+if sys.argv[3] == "classic":
+    if sum(map(width,s)) > n:
+        out=""; used=0
+        for c in s:
+            if used+width(c)>n-1: break
+            out+=c; used+=width(c)
+        s=out+"…"
+    sys.stdout.write(s)
+    sys.exit(0)
+lines=[]; line=""
+for word in s.split():
+    candidate=(line+" "+word).strip()
+    if sum(map(width,candidate))<=n: line=candidate; continue
+    if line: lines.append(line); line=""
+    for c in word:
+        if sum(map(width,line+c))>n: lines.append(line); line=""
+        line+=c
+if line: lines.append(line)
+if len(lines)>rows:
+    lines=lines[:rows]
+    while sum(map(width,lines[-1]))>n-1: lines[-1]=lines[-1][:-1]
+    lines[-1]+="…"
+print("\n".join(lines),end="")' "$w" "$([ "$preset" = classic ] && echo 1 || echo "$rows")" "$preset")
+  if [ "$preset" = classic ]; then
+    printf '\033[H\033[2J  %s▎ %s%s\033[0m' "$rule" "$ink" "$text"
+  else text=${text//$'\n'/$'\n  '}; printf '\033[H\033[2J  %s%s%s\033[0m' "$rule" "$ink" "$text"; fi; }
+dirty=1; signature=''
+trap 'dirty=1' WINCH
+while :; do
+  next="$(dimensions) $(cksum "$f")"
+  if [ "$dirty" = 1 ] || [ "$signature" != "$next" ]; then
+    dirty=0; signature=$next; show
+  fi
+  sleep 2 & s=$!; wait "$s"; kill "$s" 2>/dev/null || :
+done
+VIEW
+} > "$run/brief-view.sh"
+chmod +x "$run/brief-view.sh"
+bp=$(tmux split-window -l 3 -P -F '#{pane_id}' -t "$main" "$(q "$run/brief-view.sh")")
+[ -n "$bp" ] || no_room BRIEF
+tmux set -p -t "$bp" @label "BRIEF"
+tmux set -p -t "$bp" @color "$T_MUTED"
+
+# plan pane: under the brief — claude's plan.md as a checklist, progress on the border (ai-pane --plan)
+pp=$(tmux split-window -P -F '#{pane_id}' -t "$bp" "$(q "$BIN/ai-pane") --plan $(q "$run")")
+[ -n "$pp" ] || no_room PLAN
+tmux set -p -t "$pp" @label "PLAN"
+tmux set -p -t "$pp" @color "$T_MUTED"
+
+# Five stable panes: orchestrator plus TEAM, DETAIL, PLAN, BRIEF.
+tmux set -w -t "$main" main-pane-width 55%
+tmux select-layout -t "$main" main-vertical
+lp=$(tmux split-window -l 3 -P -F '#{pane_id}' -t "$pp" "$(q "$BIN/ai-pane") --roster $(q "$run")")
+[ -n "$lp" ] || no_room TEAM
+tmux set -p -t "$lp" @label TEAM
+tmux set -p -t "$lp" @color "$T_MUTED"
+tmux select-layout -t "$main" main-vertical
+dp=$(tmux split-window -l 3 -P -F '#{pane_id}' -t "$lp" "$(q "$BIN/ai-pane") --detail $(q "$run")")
+[ -n "$dp" ] || no_room DETAIL
+tmux set -p -t "$dp" @label DETAIL
+tmux set -p -t "$dp" @color "$T_MUTED"
+# main-vertical initially orders BRIEF, PLAN, TEAM, DETAIL; swap into attention order.
+tmux swap-pane -d -s "$bp" -t "$lp"
+tmux swap-pane -d -s "$pp" -t "$dp"
+tmux swap-pane -d -s "$bp" -t "$pp"
+if [ "$AI_LAYOUT" != classic ]; then
+  tmux swap-pane -d -s "$main" -t "$bp"
+  tmux swap-pane -d -s "$lp" -t "$pp"
+  tmux swap-pane -d -s "$dp" -t "$main"
+fi
+tmux set -t "$sess" pane-border-status top
+tmux select-layout -t "$main" main-vertical
+{
+  echo '#!/bin/bash'
+  printf 'bp=%q; pp=%q; lp=%q; dp=%q; main=%q; n=%q\n' "$bp" "$pp" "$lp" "$dp" "$main" "${#team[@]}"
+  printf 'preset=%q\n' "$AI_LAYOUT"
+  cat <<'LAYOUT'
+# one run at a time: two resizes in a row started two hooks, and the run for the old height, still resizing,
+# undid the one for the new height. Serialized, the last run reads the final height.
+exec 9> "$(dirname "$0")/layout.lock"; flock 9
+pending="$(dirname "$0")/layout.pending"
+if [ "$(tmux display -p -t "$main" '#{window_zoomed_flag}')" = 1 ]; then
+  touch "$pending"
+  exit 1
+fi
+H=$(tmux display -p -t "$bp" '#{window_height}') || exit 0
+# Four right panes need positive heights plus four borders.
+[ "$H" -gt 8 ] || exit 1
+# TEAM includes its header; ACT NOW adds two rows only while claude waits.
+take() {
+  local c=$(( $3 - dh )) m=$(( $1 - $2 )); [ "$c" -gt "$m" ] && c=$m; [ "$c" -gt 0 ] && echo "$c" || echo 0; }
+bh=1; ph=4
+if [ "$preset" != classic ] && [ "$H" -ge 35 ]; then bh=3; fi
+if [ "$preset" != classic ] && [ "$H" -lt 35 ]; then ph=2; fi
+if [ "$(tmux show -wqv -t "$main" @team_layout_focus)" = 1 ]; then focus=1; else focus=0; fi
+action_rows=0
+lh=$((n+1)); lmin=$((lh < 3 ? lh : 3))
+case "$(cat "$(dirname "$0")/claude.status" 2>/dev/null)" in waiting|permission) action_rows=2; lh=$((lh+2)); lmin=$((lmin+2));; esac
+[ "$focus" = 0 ] || lh=$((1+action_rows))
+dh=$(( H - 4 - bh - ph - lh ))
+c=$(take "$ph" 2 6); ph=$((ph-c)); dh=$((dh+c))
+c=$(take "$lh" "$lmin" 6); lh=$((lh-c)); dh=$((dh+c))
+# Below the useful TEAM minimum, keep every pane positive.
+while [ "$dh" -lt 1 ] && [ "$lh" -gt 1 ]; do lh=$((lh-1)); dh=$((dh+1)); done
+[ "$dh" -gt 0 ] || exit 1
+# Describe the whole tree: adjacent resize-pane calls redistribute space into BRIEF.
+# Top cell includes the window's top border; lower labels occupy split separators.
+W=$(tmux display -p -t "$bp" '#{window_width}')
+L=$((W * 55 / 100)); R=$((W-L-1))
+layout=$(python3 -I - "$W" "$H" "$L" "$R" "$main" "$lp" "$dp" "$pp" "$bp" "$lh" "$dh" "$ph" "$bh" "$preset" "$focus" <<'GEOMETRY'
+import sys
+w,h,l,r=map(int,sys.argv[1:5])
+ids=[s.lstrip('%') for s in sys.argv[5:10]]
+heights=list(map(int,sys.argv[10:14]))
+y=0; panes=[]
+for pane,height in zip(ids[1:],heights):
+    size=height+(y==0)
+    panes.append(f'{r}x{size},{l+1},{y},{pane}')
+    y+=size+1
+body=f'{w}x{h},0,0{{{l}x{h},0,0,{ids[0]},{r}x{h},{l+1},0['+','.join(panes)+']}'
+if sys.argv[14] != 'classic':
+    lh,dh,ph,bh=heights
+    bottom=h-bh-ph-3
+    dh=bottom-lh-1
+    y=bh+ph+3
+    body=(f'{w}x{h},0,0['
+          f'{w}x{bh+1},0,0,{ids[4]},'
+          f'{w}x{ph},0,{bh+2},{ids[3]},'
+          f'{w}x{bottom},0,{y}{{'
+          f'{l}x{bottom},0,{y},{ids[0]},'
+          f'{r}x{bottom},{l+1},{y}['
+          f'{r}x{lh},{l+1},{y},{ids[1]},'
+          f'{r}x{dh},{l+1},{y+lh+1},{ids[2]}]}}]')
+checksum=0
+for c in body:
+    checksum=((checksum>>1)|((checksum&1)<<15))+ord(c)
+    checksum &= 65535
+print(f'{checksum:04x},'+body)
+GEOMETRY
+)
+tmux select-layout -t "$main" "$layout" || exit 1
+rm -f "$pending"
+exit 0
+LAYOUT
+} > "$run/layout.sh"
+chmod +x "$run/layout.sh"
+"$run/layout.sh"
+if [ "$AI_LAYOUT" = focus ]; then
+  tmux set -w -t "$main" @team_layout_focus 1
+  "$run/layout.sh"
+fi
+# y is unused by tmux's default prefix table. Empty response releases the pin. "%%%" = the answer with its
+# quotes escaped, inside double quotes: with '%%' an apostrophe typed at the prompt ended the string and the
+# rest ran as tmux commands (x'; run-shell '…'; #). ai-pane accepts only an agent of this team as a pin.
+tmux bind-key y command-prompt -p 'Focus (agent; empty=auto)' 'set-option -w @team_pin "%%%"'
+# u is free in this prefix table; use the invoking window's run, even in another team session.
+tmux set -w -t "$main" @team_jump "$(q "$BIN/ai-pane") --attention $(q "$run")"
+tmux bind-key u if-shell -F '#{@team_jump}' "run-shell '#{@team_jump} #{window_id}'" "display-message 'Window has no team'"
+{
+  echo '#!/bin/bash'
+  printf 'brief=%q; viewer=%q\n' "$run/brief.md" "$BIN/ai-pane"
+  cat <<'POPUP'
+tmux display-popup -c "$1" -E -w 90% -h 85% -T ' brief · q close ' \
+  "cat $(printf %q "$brief") | $(printf %q "$viewer") --clean | { if command -v less >/dev/null; then env -u LESS less -R; else cat; read -r _ </dev/tty; fi; }"
+POPUP
+} > "$run/brief-popup.sh"
+chmod +x "$run/brief-popup.sh"
+tmux set -w -t "$main" @team_brief "$(q "$run/brief-popup.sh")"
+{
+  echo '#!/bin/bash'
+  printf 'main=%q; layout_script=%q\n' "$main" "$run/layout.sh"
+  cat <<'TOGGLE'
+if [ "$(tmux display -p -t "$main" '#{window_zoomed_flag}')" = 1 ]; then exit 0; fi
+if [ "$(tmux show -wqv -t "$main" @team_layout_focus)" = 1 ]; then
+  tmux set -w -t "$main" @team_layout_focus 0
+  "$layout_script"
+else
+  tmux set -w -t "$main" @team_layout_focus 1
+  "$layout_script"
+fi
+TOGGLE
+} > "$run/focus.sh"
+chmod +x "$run/focus.sh"
+tmux set -w -t "$main" @team_toggle "$(q "$run/focus.sh")"
+# Save native commands once; list-keys escapes command separators for source-file.
+for key in b t; do
+  option=@team_native_$key
+  native=$(tmux show -gqv "$option")
+  if [ -z "$native" ]; then
+    native=$(tmux list-keys -T prefix "$key" 2>/dev/null | sed -E "s/^bind-key +(-r +)?-T +prefix +$key +//; s/\\\\;/;/g")
+    [ -n "$native" ] || native="display-message 'Window has no team action'"
+    tmux set -g "$option" "$native"
+  fi
+  if [ "$key" = b ]; then
+    tmux bind-key b if-shell -F '#{@team_brief}' "run-shell '#{@team_brief} #{client_name}'" "$native"
+  else
+    tmux bind-key t if-shell -F '#{@team_toggle}' "run-shell '#{@team_toggle}'" "$native"
+  fi
+done
+# attaching a client of another size re-flows the layout: recompute on every resize
+# run-shell expands tmux formats before the shell sees the command: `#` in the path is doubled
+hook="run-shell $(q "$(q "$run/layout.sh")")"
+tmux set-hook -t "$sess" window-resized "${hook//#/##}"
+
+# "waiting" / "permission" have their own colour (0.26.0): until now they shared it with "working",
+# and a team waiting for the user looked like a team at work
+st="#{?#{==:#{@st},running},#[fg=$T_RUN]● working,#{?#{==:#{@st},stalled},#[fg=$T_ATT]! stalled,#{?#{==:#{@st},done},#[fg=$T_OK]✓ answered,#{?#{==:#{@st},failed},#[fg=$T_BAD]✗ failed,#{?#{==:#{@st},idle},#[fg=$T_MUTED]○ idle,#{?#{==:#{@st},waiting},#[fg=$T_ATT]? needs you,#{?#{==:#{@st},permission},#[fg=$T_ATT]! approve,}}}}}}}"
+tmux set -t "$sess" pane-border-lines single          # the thinnest line tmux draws (one cell, single stroke)
+tmux set -t "$sess" pane-border-indicators colour     # active pane = colour only, no arrows
+tmux set -t "$sess" pane-border-style "fg=$T_RULE"
+tmux set -t "$sess" pane-active-border-style "fg=$T_ACC"   # the one accent line on screen
+# " ● CODEX · auto  ✓ answered ": agent colour on the dot only, label in muted, no bold
+tmux set -t "$sess" pane-border-format "#[fg=#{@color}] ● #[fg=$T_MUTED]#{@label}  $st #[default]"
+tmux set -t "$sess" status-style "bg=$T_BAR,fg=$T_MUTED"
+tmux set -t "$sess" status-left "#[fg=$T_ACC,bold] ai-tiers#[fg=$T_MUTED,nobold]  team · ${name//#/##} #[fg=$T_RULE]│ "
+tmux set -t "$sess" status-left-length 60
+# live team state + key hints (ai-pane --bar), cut to the window width. Through a script in the run dir, named
+# by a user option: `#(...)` ends at the first `)` and a `#` starts a format, both legal in a project path.
+# The width of status-left goes along, so the bar knows how much is left for it.
+# `#(...)` runs in the tmux server's environment, not the session's: the skin goes along in the script
+{ echo '#!/bin/bash'; printf 'AI_THEME=%q exec %q --bar %q "$@"\n' "$AI_THEME" "$BIN/ai-pane" "$run"; } > "$run/bar.sh"
+chmod +x "$run/bar.sh"
+lw=$(( ${#name} + 23 )); [ "$lw" -gt 60 ] && lw=60   # " ai-tiers  team · <name> │ ", status-left-length
+tmux set -t "$sess" @team_bar "$(q "$run/bar.sh")"
+tmux set -t "$sess" status-interval 2
+tmux set -t "$sess" status-right "#(#{@team_bar} #{window_width} $lw)"
+tmux set -t "$sess" status-right-length 400
+tmux set -t "$sess" window-status-format ""
+tmux set -t "$sess" window-status-current-format ""
+tmux set -t "$sess" message-style "bg=$T_SUNKEN,fg=$T_ACC"
+tmux set -t "$sess" mode-style "bg=$T_RULE2,fg=$T_INK"
+# a skin with its own ground paints the panes; emerald leaves the terminal's (T_GROUND empty)
+[ -z "$T_GROUND" ] || tmux set -w -t "$main" window-style "bg=$T_GROUND"
+tmux set -t "$sess" mouse on
+tmux set -t "$sess" focus-events on
+# the bell from the claude pane (ai-claude-state) must reach the outer terminal: tmux defaults, pinned here
+tmux set -t "$sess" bell-action any
+tmux set -t "$sess" visual-bell off
+tmux set -w -t "$main" monitor-bell on
+# drawers (zen-term idea): a tool floats over the layout instead of taking a pane. tmux key tables are
+# server-wide, so these two prefix keys exist in every session; both are unbound in a default tmux.
+tmux set -t "$sess" popup-style "bg=$T_BAR,fg=$T_INK"
+tmux set -t "$sess" popup-border-style "fg=$T_RULE2"
+tmux set -t "$sess" popup-border-lines single
+tmux bind-key g display-popup -E -w 90% -h 85% -d '#{pane_current_path}' -T ' git · q close ' \
+  'if command -v lazygit >/dev/null; then lazygit; else git status -sb; printf "\nlazygit missing (install from github.com/jesseduffield/lazygit into ~/.local/bin) — Enter closes: "; read -r _; fi'
+tmux bind-key e display-popup -E -w 90% -h 85% -d '#{pane_current_path}' -T ' shell · exit close ' "${SHELL:-bash}"
+tmux select-pane -t "$main"
+
+printf "   ${GREEN}✓${NC} run ${DIM}%s${NC}\n" "$run"
+if [ -n "${TMUX:-}" ]; then tmux switch-client -t "$sess"; else exec tmux attach -t "$sess"; fi

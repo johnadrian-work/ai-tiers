@@ -1,0 +1,189 @@
+"""Portable first-run setup and diagnostics. Uses only the Python standard library."""
+import argparse
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import shlex
+import subprocess
+import sys
+import urllib.request
+import urllib.parse
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import config
+
+
+def settings():
+    with contextlib.redirect_stdout(io.StringIO()) as output:
+        config.load()
+    env = dict(os.environ)
+    for assignment in shlex.split(output.getvalue()):
+        if assignment == 'export':
+            continue
+        key, value = assignment.split('=', 1)
+        env[key] = value
+    return env
+
+
+def command(args):
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, timeout=10)
+        return p.returncode == 0, (p.stdout + p.stderr).strip()
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, str(exc)
+
+
+def doctor(as_json):
+    checks = []
+
+    def add(status, name, detail, fix=''):
+        checks.append(dict(status=status, name=name, detail=" ".join(str(detail).splitlines()), fix=fix))
+
+    add('PASS' if platform.system() == 'Linux' else 'FAIL', 'OS', platform.system(), 'Use Linux.')
+    for name, args, minimum in [('bash', ['--version'], (5,)), ('tmux', ['-V'], (3, 3)),
+                                ('python3', ['--version'], (3, 11)), ('git', ['--version'], ()),
+                                ('flock', ['--version'], ()), ('curl', ['--version'], ())]:
+        ok, text = command([name, *args])
+        version = re.search(r'(\d+)\.(\d+)', text)
+        if minimum:
+            ok = ok and bool(version) and tuple(map(int, version.groups())) >= minimum
+        add('PASS' if ok else 'FAIL', name, text.splitlines()[0] if text else 'not found',
+            f'Install {name}' + (f' >= {".".join(map(str, minimum))}.' if minimum else '.'))
+    path = config.config_dir() / 'config.toml'
+    try:
+        env = settings()
+        add('PASS', 'config', str(path) if path.exists() else 'absent; defaults apply')
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        add('FAIL', 'config', str(exc), f'Fix {path}; see docs/CONFIG.md.')
+        env = None
+    if env is not None:
+        agents = ['claude', *dict.fromkeys(env['AI_WORKERS'].split())]
+        count = env.get('AI_CLAUDE_WORKERS', '0')
+        count = int(count) if re.fullmatch('[0-4]', count) else 0
+        for agent in agents:
+            if agent.startswith('w') and int(agent[1:]) > count:
+                continue
+            cli = 'claude' if agent.startswith('w') else agent
+            if agent == 'qwen' and not env['QWEN_LOCAL_URL']:
+                add('SKIP', 'qwen', 'not configured; set [qwen] url')
+                continue
+            if not shutil.which(cli):
+                add('FAIL', agent, 'CLI not on PATH', f'Install {cli} and add it to PATH.')
+                continue
+            ok, version = command([cli, '--version'])
+            add('PASS' if ok else 'FAIL', agent + ' version', version, f'Reinstall {cli}; verify {cli} --version.')
+            if cli in ('claude', 'codex'):
+                if cli == 'codex' and env.get('OPENAI_API_KEY'):
+                    ok, detail = True, 'OPENAI_API_KEY is set'
+                else:
+                    ok, detail = command([cli, *(['auth', 'status'] if cli == 'claude' else ['login', 'status'])])
+                if cli == 'claude':
+                    # Never expose raw auth output: it can contain account identifiers.
+                    try:
+                        auth = json.loads(detail)
+                    except (ValueError, TypeError):
+                        auth = {}
+                    if not isinstance(auth, dict):
+                        auth = {}
+                    ok = ok and auth.get('loggedIn', True) is not False
+                    labels = []
+                    for key, allowed in (
+                        ('authMethod', ('claude.ai', 'api_key', 'console')),
+                        ('subscriptionType', ('free', 'pro', 'max', 'team', 'enterprise')),
+                    ):
+                        value = auth.get(key)
+                        if isinstance(value, str) and value in allowed:
+                            labels.append(value)
+                    detail = 'logged in' if ok else 'not logged in'
+                    if ok and labels:
+                        detail += ' (' + ', '.join(labels) + ')'
+                if cli == 'codex':
+                    detail = 'logged in' if ok else 'not logged in'
+                add('PASS' if ok else 'FAIL', agent + ' login', detail, f'Run {cli} ' + ('auth login.' if cli == 'claude' else 'login.'))
+            elif cli == 'agy':
+                tokens = [Path.home() / name / 'oauth_creds.json'
+                          for name in ('.gemini/antigravity-cli', '.antigravitycli')]
+                present = any(p.is_file() and p.stat().st_size > 0 for p in tokens)
+                add('WARN' if present else 'FAIL', 'agy login',
+                    'token file only, unverified' if present else 'No token file', 'Run agy to log in')
+            elif cli == 'qwen':
+                try:
+                    if urllib.parse.urlsplit(env['QWEN_LOCAL_URL']).scheme not in ('http', 'https'):
+                        raise ValueError('qwen.url must use http or https')
+                    url = env['QWEN_LOCAL_URL'].rstrip('/') + '/models'
+                    with urllib.request.urlopen(url, timeout=5) as response:
+                        data = json.load(response)
+                    ok = env['QWEN_LOCAL_MODEL'] in [item['id'] for item in data['data']]
+                    add('PASS' if ok else 'FAIL', 'qwen model', env['QWEN_LOCAL_MODEL'], 'Set [qwen] model to an ID returned by GET <url>/models.')
+                except Exception as exc:
+                    add('FAIL', 'qwen models', str(exc), 'Set [qwen] url to a reachable http or https OpenAI-compatible endpoint.')
+    if as_json:
+        print(json.dumps(checks, indent=2))
+    else:
+        for item in checks:
+            print(f"{item['status']} {item['name']}: {item['detail']}" + (f" Fix: {item['fix']}" if item['status'] == 'FAIL' else ''))
+    return int(any(item['status'] == 'FAIL' for item in checks))
+
+
+def init(non_interactive):
+    path = (config.config_dir() / 'config.toml').absolute()
+    if any(p.is_symlink() for p in (path, *path.parents)):
+        print(f'Refusing symlink in config path: {path}', file=sys.stderr)
+        return 1
+    if path.exists():
+        print(f'Existing file left untouched: {path}. Compare with docs/CONFIG.md using diff -u.')
+    else:
+        workers = ['codex', 'agy']
+        sandbox = True
+        if not non_interactive:
+            workers = [name for name in ('codex', 'agy', 'qwen', 'w1', 'w2', 'w3', 'w4')
+                       if input(f'Enable {name}? [y/N] ').strip().lower() in ('y', 'yes')]
+            sandbox = input('Keep sandbox on? [Y/n] ').strip().lower() not in ('n', 'no')
+        template = ('# ai-tiers configuration. Environment variables take precedence.\n'
+                    f'sandbox = {str(sandbox).lower()}\nworkers = {json.dumps(workers)}\n'
+                    '# env_file = "/path/to/optional.env"\n# projects_root = "/path/to/projects"\n'
+                    '# roles_dir = "/path/to/roles"\n\n[qwen]\n'
+                    '# url = "http://localhost:8080/v1"\n# model = "your-model-id"\n\n'
+                    '[memory]\nenabled = false\n# command = "aix remember"\n')
+        try:
+            # Walk from the root using directory descriptors to reject symlink races.
+            with contextlib.ExitStack() as stack:
+                directory = os.open(path.anchor, os.O_RDONLY | os.O_DIRECTORY)
+                stack.callback(os.close, directory)
+                for part in path.absolute().parent.parts[1:]:
+                    try:
+                        os.mkdir(part, mode=0o700, dir_fd=directory)
+                    except FileExistsError:
+                        pass
+                    directory = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+                    stack.callback(os.close, directory)
+                fd = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                             0o600, dir_fd=directory)
+                with os.fdopen(fd, 'w') as output:
+                    output.write(template)
+        except FileExistsError:
+            if path.is_symlink():
+                print(f'Refusing symlink in config path: {path}', file=sys.stderr)
+                return 1
+            print(f'Existing file left untouched: {path}. Use diff -u to compare.')
+        except OSError as exc:
+            print(f'Cannot create {path}: {exc}', file=sys.stderr)
+            return 1
+        else:
+            print(f'Created {path}')
+    print('ai doctor\ncd <your repo> && ai team')
+    return 0
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers(dest='command', required=True)
+    commands.add_parser('doctor').add_argument('--json', action='store_true')
+    commands.add_parser('init').add_argument('--non-interactive', action='store_true')
+    args = parser.parse_args()
+    sys.exit(doctor(args.json) if args.command == 'doctor' else init(args.non_interactive))

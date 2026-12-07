@@ -1,0 +1,19 @@
+# Exact compatibility tokens only: <path> | <rule> | <exact token> | <reason>
+bin/ai | private-term | CULTERIO_ROOT | Deprecated compatibility identifier.
+bin/ai-team | private-term | CULTERIO_ROOT | Deprecated compatibility identifier.
+share/config.py | private-term | CULTERIO_ROOT | Deprecated compatibility identifier.
+docs/CONFIG.md | private-term | CULTERIO_ROOT | Deprecated compatibility identifier.
+docs/CONFIG.md | private-term | poarta | Deprecated compatibility identifier.
+docs/CONFIG.md | private-term | vatra | Deprecated compatibility identifier.
+share/theme.sh | private-term | poarta | Deprecated compatibility identifier.
+share/theme.sh | private-term | vatra | Deprecated compatibility identifier.
+tests/test-config.py | private-term | CULTERIO_ROOT | Deprecated compatibility identifier.
+tests/test-config.py | private-term | poarta | Deprecated compatibility identifier.
+tests/test-config.py | private-term | vatra | Deprecated compatibility identifier.
+tests/test-layout.sh | private-term | poarta | Deprecated compatibility identifier.
+tests/test-attention.py | private-term | poarta | Deprecated compatibility identifier.
+tests/test-attention.py | private-term | vatra | Deprecated compatibility identifier.
+tools/aix/src/memory_api.rs | private-term | CUGET_API_URL | Deprecated compatibility identifier.
+tools/aix/src/memory_api.rs | private-term | CUGET_API_KEY | Deprecated compatibility identifier.
+tools/aix/tests/memory_api_config.rs | private-term | CUGET_API_URL | Deprecated compatibility identifier.
+tools/aix/tests/memory_api_config.rs | private-term | CUGET_API_KEY | Deprecated compatibility identifier.

@@ -1,0 +1,71 @@
+#!/usr/bin/env -S python3 -I
+"""ai-agy-stream — turn agy's `--output-format stream-json` back into text, for ai-task.
+
+Usage: agy --mode plan -p "..." --output-format stream-json | ai-agy-stream <answer_file> <session_file>
+
+stream-json is the only print-mode output that carries the conversation_id ai-task needs for
+`--continue`. From the stream this writes:
+  stdout        one "· step N <tool_name or step_type> <state> [target]" line per step (the pane shows them live), then the final answer
+  answer_file   the final answer text (what the orchestrator reads)
+  session_file  the conversation_id — written only on a SUCCESS result with a non-empty answer. ai-task passes
+                <agent>.session.new and promotes it to <agent>.session only when the whole pipeline ended
+                with rc 0 (0.25.3): agy can print SUCCESS and still exit non-zero
+Lines that are not JSON (agy warnings) pass through to stdout unchanged.
+Exit 1 only on an explicit non-SUCCESS result. A stream cut short (kill, timeout) exits 0 on purpose:
+under `set -o pipefail` ai-task must see agy's own rc (124/137), not ours.
+"""
+import json
+import sys
+import re
+import unicodedata
+
+
+def main(argv):
+    if len(argv) != 3:
+        print("usage: ai-agy-stream <answer_file> <session_file>", file=sys.stderr)
+        return 2
+    answer_file, session_file = argv[1], argv[2]
+    result = None
+    cid = None
+    for raw in sys.stdin:
+        line = raw.rstrip("\n")
+        event = None
+        if line.startswith("{"):
+            try:
+                event = json.loads(line)
+            except ValueError:
+                event = None
+        if not isinstance(event, dict):
+            print(line, flush=True)
+            continue
+        if not cid and event.get("conversation_id"):
+            cid = str(event["conversation_id"])
+        step = event.get("step_update")
+        if isinstance(step, dict):
+            info = step.get("tool_info")
+            if not isinstance(info, dict): info = {}
+            params = info.get("parameters")
+            if not isinstance(params, dict): params = {}
+            def sanitize(value):
+                value = re.sub(r'\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|$)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b.', '', str(value))
+                return ''.join(c for c in value if unicodedata.category(c) not in ('Cc', 'Cf'))
+            target = sanitize(params.get("Path") or params.get("CommandLine") or params.get("query") or params.get("Pattern") or "")
+            verb = sanitize(step.get("tool_name") or step.get("step_type", ""))
+            print("· step %s %s %s%s" % (sanitize(step.get("step_index", "?")), verb, sanitize(step.get("state", "")), (" " + target) if target else ""), flush=True)
+        if isinstance(event.get("result"), dict):
+            result = event["result"]
+    if result is None:
+        return 0
+    ok = result.get("status") == "SUCCESS"
+    text = result.get("response") or ""
+    with open(answer_file, "w") as f:
+        f.write(text)
+    if ok and text and cid:
+        with open(session_file, "w") as f:
+            f.write(cid)
+    print(text, end="" if text.endswith("\n") else "\n", flush=True)
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

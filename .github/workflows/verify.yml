@@ -1,0 +1,67 @@
+name: Verify
+
+# Use Ubuntu 26.04 for the tmux 3.6 layout features tested below.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    container:
+      image: ubuntu:26.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      LANG: C.UTF-8
+      TERM: xterm-256color
+    steps:
+      # node + git first: actions/checkout is a node action and the bare image has neither
+      - name: Dependencies
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends ca-certificates git nodejs \
+            tmux fzf less shellcheck procps ncurses-bin ncurses-term python3 util-linux curl \
+            cargo gcc libc6-dev >/dev/null
+          tmux -V; shellcheck --version | sed -n 2p; cargo --version
+
+      - uses: actions/checkout@v4
+
+      - name: shellcheck
+        run: shellcheck -S warning bin/ai bin/ai-task bin/ai-team bin/ai-pane bin/ai-verdict bin/ai-wait bin/ai-claude-state bin/tswitch share/config.sh install.sh scripts/check-public-tree.sh tests/*.sh
+
+      - name: python
+        run: |
+          python3 -m py_compile share/setup.py tests/test-setup.py share/config.py share/connectors.py tests/test-config.py share/phases.py tests/test-phases.py share/team-render.py bin/ai-stats bin/ai-agy-stream share/ai-background.py share/codex-permissions.py tests/test-codex-sandbox.py
+          python3 -I tests/test-codex-sandbox.py --unit-only
+          python3 -I tests/test-config.py
+          python3 -I tests/test-setup.py
+
+      # not as root: the suites check that an unwritable ledger / log is an error, and root writes anyway
+      - name: Shell and tmux suites
+        run: |
+          useradd -m ci
+          cp -r . /tmp/src && chown -R ci /tmp/src
+          su ci -c 'cd /tmp/src && export LANG=C.UTF-8 TERM=xterm-256color && set -e && tests/test-ai.sh && tests/test-team.sh && tests/test-layout.sh && tests/test-presets.sh'
+
+      - name: aix (cargo test)
+        run: |
+          cd tools/aix
+          cargo test
+          cargo build
+          cd ../..
+          python3 -I tests/test-audit.py
+
+      - name: Public tree hygiene
+        run: |
+          bash scripts/check-public-tree.sh
+          bash tests/test-public-tree.sh

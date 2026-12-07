@@ -1,0 +1,11 @@
+*.bak
+*.swp
+.DS_Store
+__pycache__/
+target/
+Cargo.lock
+
+# Temporary local verification artifacts.
+.verify/
+
+/todos.md

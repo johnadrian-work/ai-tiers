@@ -1,0 +1,36 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "_comment": "Optional OpenCode providers. Set provider credentials and QWEN_LOCAL_URL in your environment.",
+  "model": "openrouter/deepseek/deepseek-v4-flash",
+  "provider": {
+    "openrouter": {
+      "options": {
+        "apiKey": "{env:OPENROUTER_API_KEY}"
+      }
+    },
+    "ollama": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Ollama (local)",
+      "options": {
+        "baseURL": "http://localhost:11434/v1"
+      },
+      "models": {
+        "qwen2.5-coder:14b": {
+          "name": "Qwen 2.5 Coder 14B (T4 fast)"
+        }
+      }
+    },
+    "llamaswap": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "llama-swap (PC local)",
+      "options": {
+        "baseURL": "{env:QWEN_LOCAL_URL}"
+      },
+      "models": {
+        "qwen-35b-agent": {
+          "name": "Qwen 3.6 35B-A3B (T4+, 64k ctx)"
+        }
+      }
+    }
+  }
+}

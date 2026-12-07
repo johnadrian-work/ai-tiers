@@ -1,0 +1,35 @@
+#!/bin/bash
+# Health check for T3 (OpenRouter) and T4 (Ollama local) backup AI tiers
+
+# shellcheck source=/dev/null
+. "$(dirname "$(readlink -f "$0")")/../share/config.sh" || exit 2
+ai_load_config || exit 2
+[ -n "$AI_ENV_FILE" ] && [ -f "$AI_ENV_FILE" ] && source "$AI_ENV_FILE"
+
+echo "=== AI Backup Tiers Status ==="
+
+# T3: OpenRouter (DeepSeek V4)
+T3_RESP=$(curl -sf --max-time 5 -H "Authorization: Bearer $OPENROUTER_API_KEY" \
+  https://openrouter.ai/api/v1/credits 2>/dev/null)
+if [ -n "$T3_RESP" ]; then
+  BAL=$(echo "$T3_RESP" | python3 -I -c "
+import json, sys
+d = json.load(sys.stdin)['data']
+remaining = d['total_credits'] - d['total_usage']
+status = 'OK' if remaining > 0 else 'NO CREDIT'
+print(f\"{status}  \${remaining:.2f} remaining (used \${d['total_usage']:.4f})\")
+" 2>/dev/null)
+  # an answer the parser does not read ({}, an error body) is not a healthy tier with an empty status
+  echo "T3 OpenRouter:  ${BAL:-DOWN  (unexpected response)}"
+else
+  echo "T3 OpenRouter:  DOWN  (key invalid or network)"
+fi
+
+# T4: Ollama local
+if TAGS=$(curl -sf --max-time 3 http://localhost:11434/api/tags 2>/dev/null); then
+  COUNT=$(echo "$TAGS" | python3 -I -c "import json,sys;print(len(json.load(sys.stdin)['models']))" 2>/dev/null)
+  if [ -n "$COUNT" ]; then echo "T4 Ollama:      OK  ($COUNT models loaded)"
+  else echo "T4 Ollama:      DOWN  (unexpected response)"; fi
+else
+  echo "T4 Ollama:      DOWN"
+fi
