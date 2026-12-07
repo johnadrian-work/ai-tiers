@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Exercise resize invalidation against the real idle DETAIL pane process."""
+"""Exercise resize invalidation against the real idle pane processes."""
 import os
 from pathlib import Path
 import selectors
+import shlex
+import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -12,35 +15,54 @@ import unittest
 REPO = Path(__file__).resolve().parents[1]
 
 
-class DetailRedraw(unittest.TestCase):
+class PaneRedraw(unittest.TestCase):
     def test_resize_during_frame_is_not_lost(self):
+        self.check_resize("--detail")
+
+    def test_plan_resize_during_frame_is_not_lost(self):
+        self.check_resize("--plan")
+
+    def test_roster_resize_during_frame_is_not_lost(self):
+        self.check_resize("--roster")
+
+    def check_resize(self, mode):
+        sleep = shutil.which("sleep")
+        self.assertIsNotNone(sleep, "The sleep executable must be available.")
+        gate_condition = {
+            "--detail": '[ "$1" = -I ] && [ "$2" = - ]',
+            "--plan": '[ "$1" = -I ] && [ "$2" = -c ]',
+            "--roster": '[ "$1" = -I ] && [[ "$2" == */team-render.py ]]',
+        }[mode]
+        marker = b"prefix z zoom" if mode == "--detail" else b"\x1b[J"
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "team.env").write_text("codex=review\n")
             (root / "codex.status").write_text("idle\n")
+            (root / "codex.cur").write_text("1 1 0\n")
+            (root / "plan.md").write_text("- [~] Review changes\n")
             tools = root / "bin"
             tools.mkdir()
-            # Pause the first verdict count, after the idle row has been drawn.
+            # Pause a rendering subprocess inside the first frame.
             # This controls signal timing without changing the product script.
             wrapper = tools / "python3"
             wrapper.write_text(
                 '#!/bin/bash\n'
-                'if [ "$1" = -I ] && [ "$2" = - ] && [ ! -e "$REDRAW_GATE" ]; then\n'
+                f'if {gate_condition} && [ ! -e "$REDRAW_GATE" ]; then\n'
                 '  touch "$REDRAW_GATE"\n'
                 '  while [ ! -e "$REDRAW_RELEASE" ]; do sleep 0.01; done\n'
                 'fi\n'
-                'exec /usr/bin/python3 "$@"\n'
+                f'exec {shlex.quote(sys.executable)} "$@"\n'
             )
             wrapper.chmod(0o755)
             sleeper = tools / "sleep"
-            sleeper.write_text('#!/bin/bash\n[ "$1" != 1 ] || touch "$REDRAW_SETTLED"\nexec /usr/bin/sleep "$@"\n')
+            sleeper.write_text('#!/bin/bash\n[ "$1" != 1 ] || touch "$REDRAW_SETTLED"\nexec ' + shlex.quote(sleep) + ' "$@"\n')
             sleeper.chmod(0o755)
             env = dict(os.environ, HOME=directory, TERM="xterm", COLUMNS="80", LINES="10",
                        PATH=f"{tools}:/usr/bin:/bin", REDRAW_GATE=str(root / "gate"),
                        REDRAW_RELEASE=str(root / "release"), REDRAW_SETTLED=str(root / "settled"))
             for key in ("TMUX", "TMUX_PANE", "AI_THEME"):
                 env.pop(key, None)
-            process = subprocess.Popen([str(REPO / "bin/ai-pane"), "--detail", directory],
+            process = subprocess.Popen([str(REPO / "bin/ai-pane"), mode, directory],
                                        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                        start_new_session=True)
             output = bytearray()
@@ -60,24 +82,28 @@ class DetailRedraw(unittest.TestCase):
 
             try:
                 self.assertTrue(wait_for(lambda: (root / "gate").exists()), "The first frame must reach the gate.")
-                self.assertIn("○ idle".encode(), output, "The idle row must precede the verdict count.")
+                if mode == "--detail":
+                    self.assertIn("○ idle".encode(), output, "The idle row must precede the verdict count.")
                 (root / "release").touch()
-                self.assertTrue(wait_for(lambda: output.count(b"prefix z zoom") >= 1))
+                self.assertTrue(wait_for(lambda: output.count(marker) >= 1))
                 self.assertTrue(wait_for(lambda: (root / "settled").exists()),
                                 "The first frame must commit its cache before the next resize.")
                 (root / "gate").unlink()
                 (root / "release").unlink()
-                frames = output.count(b"prefix z zoom")
+                frames = output.count(marker)
                 process.send_signal(signal.SIGWINCH)
                 self.assertTrue(wait_for(lambda: (root / "gate").exists()),
                                 "A resize after drawing must start another frame.")
                 process.send_signal(signal.SIGWINCH)
                 (root / "release").touch()
-                self.assertTrue(wait_for(lambda: output.count(b"prefix z zoom") >= frames + 2),
+                self.assertTrue(wait_for(lambda: output.count(marker) >= frames + 2),
                                 "A resize during drawing must trigger an additional complete frame.")
                 self.assertIsNone(process.poll(), "The pane must remain alive after both resizes.")
             finally:
-                os.killpg(process.pid, signal.SIGTERM)
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
                 process.communicate(timeout=5)
                 selector.close()
 
