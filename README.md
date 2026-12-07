@@ -34,7 +34,7 @@
 1. **Clone and install** (idempotent: symlinks `bin/*` into `~/.local/bin/`):
 
    ```bash
-   git clone https://github.com/<owner>/ai-tiers.git
+   git clone https://github.com/johnadrian-work/ai-tiers.git
    cd ai-tiers
    ./install.sh
    ```
