@@ -2,6 +2,7 @@
 
 ## 0.44.1 — 2026-12-07
 
+- Share bounded tmux assertion polling with preset tests, including zoom checks and pane dumps on timeout.
 - Poll layout assertions until the renderer and client status line are ready, with bounded waits and captured-pane timeout diagnostics.
 - Correct the README clone URL.
 - Trust the checkout directory in GitHub and Forgejo CI, and guard Git installation and trust ordering with regression checks.
