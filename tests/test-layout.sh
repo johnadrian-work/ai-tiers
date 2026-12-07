@@ -83,6 +83,21 @@ frame=7
 CHECK
   printf '%s:%s:%s' "$pass" "$fail" "$frame"
 )" "1:0:7"
+# Absence alone must not accept a stale frame before the fixture appears.
+check "Negative polling waits for the fixture and rejects its bad frame" "$(
+  pass=0; fail=0; frame=0
+  eventually <<'CHECK' >/dev/null
+case "$frame" in
+  0) rendered='○ agy idle' ;;
+  1) rendered='● codex working #5 9999m' ;;
+  *) rendered='● codex working #5 0s' ;;
+esac
+frame=$((frame+1))
+check "partial fixture is rendered" "$(grep -c 'codex .*#5' <<<"$rendered")" 1 &&
+check "no huge elapsed time" "$(grep -cE '[0-9]{4,}m' <<<"$rendered")" 0
+CHECK
+  printf '%s:%s:%s' "$pass" "$fail" "$frame"
+)" "1:0:3"
 # A missing state must fail, and its diagnostic must include the last captured pane.
 (
   tm() { if [ "$1" = list-panes ]; then echo '%stub'; else echo 'partial roster: 1 idle'; fi; }
@@ -138,12 +153,11 @@ check "Brief editing preserves the ending" "$(tm capture-pane -p -t launch | gre
 CHECK
 tm send-keys -t launch Enter
 
-sess=""; for _ in $(seq 20); do
-  sess=$(tm list-sessions -F '#{session_name}' 2>/dev/null | grep '^ai-pr-' | head -1)
-  [ -n "$sess" ] && break; sleep 0.1
-done
+sess=""
+eventually 6 <<'CHECK'
+sess=$(tm list-sessions -F '#{session_name}' 2>/dev/null | grep '^ai-pr-' | head -1)
 check "Team session starts" "$([ -n "$sess" ] && echo yes || echo no)" yes
-[ -n "$sess" ] || { echo; echo "  $pass ok, $fail failed"; exit 1; }
+CHECK
 eventually <<'CHECK'
 check "sess setup labels PLAN" "$(tm list-panes -t "$sess" -F '#{@label}' | grep -c '^PLAN')" 1
 CHECK
@@ -603,6 +617,8 @@ check "$count agents: key pins chosen agent" "$(pin):$(focused)" agy:agy
 CHECK
   echo running > "$wr/codex.status"; printf 'activity while pinned\n' >> "$wr/codex.log"
   eventually <<'CHECK'
+rendered=$(tm capture-pane -p -t "$wl")
+check "$count agents: pinned roster renders newer activity" "$(grep -c '^● codex ' <<<"$rendered")" 1 &&
 check "$count agents: pin holds against newer activity" "$(focused)" agy
 CHECK
   echo idle > "$wr/codex.status"
@@ -809,7 +825,9 @@ rm -f "$wr/codex.role"
 # [7] .cur / .status read half-written: no huge duration, no crash
 printf '5' > "$wr/codex.cur"; echo running > "$wr/codex.status"; : > "$wr/agy.status"; printf '7\tabc\t' > "$wr/agy.cur"
 eventually <<'CHECK'
-check "Partial .cur files do not produce huge elapsed times" "$(tm capture-pane -p -t "$wl" | grep -cE '[0-9]{4,}m')" 0
+rendered=$(tm capture-pane -p -t "$wl")
+check "Partial .cur fixture renders task #5" "$(grep -c 'codex .*#5' <<<"$rendered")" 1 &&
+check "Partial .cur files do not produce huge elapsed times" "$(grep -cE '[0-9]{4,}m' <<<"$rendered")" 0
 CHECK
 tm set -w -t "$ws" @team_pin agy
 eventually <<'CHECK'
