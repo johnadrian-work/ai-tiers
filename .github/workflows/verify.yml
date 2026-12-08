@@ -44,17 +44,25 @@ jobs:
 
       - name: python
         run: |
-          python3 -m py_compile share/setup.py tests/test-setup.py share/config.py share/connectors.py tests/test-config.py share/phases.py tests/test-phases.py share/team-render.py bin/ai-stats bin/ai-agy-stream share/ai-background.py share/codex-permissions.py tests/test-codex-sandbox.py
+          python3 -m py_compile share/setup.py tests/test-setup.py tests/test-pane-redraw.py share/config.py share/connectors.py tests/test-config.py share/phases.py tests/test-phases.py share/team-render.py bin/ai-stats bin/ai-agy-stream share/ai-background.py share/codex-permissions.py tests/test-codex-sandbox.py
           python3 -I tests/test-codex-sandbox.py --unit-only
           python3 -I tests/test-config.py
           python3 -I tests/test-setup.py
+          python3 -I tests/test-pane-redraw.py
 
       # not as root: the suites check that an unwritable ledger / log is an error, and root writes anyway
-      - name: Shell and tmux suites
+      - name: Prepare shell and tmux suites
         run: |
           useradd -m ci
           cp -r . /tmp/src && chown -R ci /tmp/src
-          su ci -c 'cd /tmp/src && export LANG=C.UTF-8 TERM=xterm-256color && set -e && tests/test-ai.sh && tests/test-team.sh && tests/test-layout.sh && tests/test-presets.sh'
+      - name: ai suite
+        run: su ci -c 'cd /tmp/src && export LANG=C.UTF-8 TERM=xterm-256color && set -e && tests/test-ai.sh'
+      - name: team suite
+        run: su ci -c 'cd /tmp/src && export LANG=C.UTF-8 TERM=xterm-256color && set -e && tests/test-team.sh'
+      - name: layout suite
+        run: su ci -c 'cd /tmp/src && export LANG=C.UTF-8 TERM=xterm-256color && set -e && tests/test-layout.sh'
+      - name: presets suite
+        run: su ci -c 'cd /tmp/src && export LANG=C.UTF-8 TERM=xterm-256color && set -e && tests/test-presets.sh'
 
       - name: aix (cargo test)
         run: |

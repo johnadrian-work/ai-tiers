@@ -1,6 +1,6 @@
 # Team Mode (`ai team`) — Workflow, Layout, Isolation, and Operations
 
-> Version: 0.44.0 · Source of truth: `bin/` and `share/`. If this guide and the code disagree, the code wins.
+> Version: 0.44.2 · Source of truth: `bin/` and `share/`. If this guide and the code disagree, the code wins.
 
 ## 1. Overview
 
