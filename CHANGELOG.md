@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.44.2 — 2026-12-08
+
+- Redraw DETAIL when task snapshot fields, prompts, or final answers change; acknowledge only numeric tasks.
+- Publish completion log footers before status.
+- Add a deterministic redraw race regression, separate CI shell suites, and preserve Git repository diagnostics.
+- Rollback: revert the 0.44.2 patch; this restores the redraw race. No data migration is required.
+
 ## 0.44.1 — 2026-12-07
 
 - Preserve PLAN and ROSTER resize invalidation during rendering, and retry failed ROSTER frames.

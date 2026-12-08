@@ -459,11 +459,11 @@ finish() {  # status + ledger + log footer, also on Ctrl-C / kill; rc 1 if any w
   fi
   printf '%s\t%s\t%s\n' "$n" "$outcome" "$(date +%H:%M:%S)" >> "$ledger" || ok=1
   if [ "$rc" -eq 0 ]; then
-    echo "done" > "$status" || ok=1
     printf '\n✓ TASK #%s response received · %s\n' "$n" "$(date +%H:%M:%S)" >> "$log" || ok=1
+    echo "done" > "$status" || ok=1
   else
-    echo "failed" > "$status" || ok=1
     printf '\n✗ TASK #%s failed (%s) · %s\n' "$n" "$why" "$(date +%H:%M:%S)" >> "$log" || ok=1
+    echo "failed" > "$status" || ok=1
   fi
   return "$ok"
 }

@@ -34,12 +34,12 @@ while [ $# -gt 0 ]; do
 done
 
 if [ -z "$repo" ]; then
-  repo=$(git rev-parse --show-toplevel 2>/dev/null) || {
+  repo=$(git rev-parse --show-toplevel) || {
     echo "check-public-tree: not inside a git repository" >&2
     exit 2
   }
 else
-  repo=$(git -C "$repo" rev-parse --show-toplevel 2>/dev/null) || {
+  repo=$(git -C "$repo" rev-parse --show-toplevel) || {
     echo "check-public-tree: not a git repository: $repo" >&2
     exit 2
   }

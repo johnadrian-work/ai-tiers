@@ -1,6 +1,6 @@
 # `ai-tiers` — Architecture and Design Decisions
 
-> Version: **0.44.0** · Source of truth: `bin/`, `share/`, and `tools/aix/`. If this document and the code disagree, the code is authoritative.
+> Version: **0.44.2** · Source of truth: `bin/`, `share/`, and `tools/aix/`. If this document and the code disagree, the code is authoritative.
 
 ---
 
@@ -60,12 +60,14 @@
 - **`bin/ai-claude-state`**: session-scoped Claude Code hook (`--settings <run>/hooks.json`). Updates `claude.status`, `@st`, and terminal `BEL` on `UserPromptSubmit`, `Stop`, `StopFailure`, and `Notification` (`permission_prompt|idle_prompt`), and updates `claude.phase` from `PreToolUse` `Bash` commands (`ai-task`, `ai-wait`, `ai-verdict`, `git merge|cherry-pick|apply`).
 - **`bin/ai-pane` + `share/team-render.py` + `share/phases.py`**:
   - `ai-pane` is read-only over task state; it writes only `tmux` options (`@label`, `@st`, `@color`, `@team_focus`, `@team_pin`, `@team_attention`) and atomic `<agent>.<task>.seen` acknowledgment markers.
+  - DETAIL redraw signatures include the task number, start time, log offset, prompt, and final answer. Completion acknowledgments require a numeric task number.
   - `ai-pane --roster` feeds exactly 10 TSV fields (`agent, state, task, start, end, queue, role, model, unseen, phase`) to `share/team-render.py`, which computes Unicode display-cell widths, drops `PHASE` (`< 79` cols), `ROLE` (`< 66`), and `MODEL` (`< 86`), and folds low-priority rows when height is tight.
   - `share/phases.py watch` observes `<agent>.log` every 50 ms under the agent lock and appends JSONL phase transitions to `<agent>.phases` (`reading`, `searching`, `analyzing`, `editing`, `testing`, `answer`).
 
 ### 2.4. Task Execution, Background Supervision, Verdicts, and Stats
 
 - **`bin/ai-task`**: dispatches one headless worker task (`--write`, `--bg`, `--continue`, `--role`, `--model`). Serializes per-agent access via `flock` on `$AI_RUN/<agent>.lock` (FD 9, closed in worker with `9>&-`), enforces `AI_QUEUE_MAX_WAIT` (`1800`s, exit `75`), writes `<agent>.tasks`, runs stall watchdog (`AI_STALL_SECS=90`), enforces `timeout -k 10 $AI_TASK_TIMEOUT` (`900`s) verified with `EPOCHREALTIME`, detects `quota` failures, cleans up descendants and `setsid` orphans via `AI_TASK_MARK`, runs `check_git()` change detection, and manages `--write` worktrees via `safe_git()`.
+  - Task finalization appends the log footer before publishing terminal status.
 - **`bin/ai-agy-stream`**: filters `agy --output-format stream-json` into single-line step logs, writes the final response to `<agent>.last.md`, and stages `conversation_id` into `<agent>.session.new` only on `status == "SUCCESS"` with non-empty output (promoted by `ai-task` only on pipeline `rc=0`).
 - **`bin/ai-wait` + `share/ai-background.py`**:
   - `start` creates `$AI_RUN/jobs/<agent>.<id>/`, writes `submitted`, and starts `supervise` in its own session (`start_new_session=True`).

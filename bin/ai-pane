@@ -544,7 +544,7 @@ draw_detail() {  # the followed agent: border label + colour, 1-2 lines of the t
   [ "$rows" -gt 1 ] && printf '\033[%d;1H  %s%s%s%s%s%s\033[K' "$rows" "$(ansi "$(agent_color "$a")")" "$left" "$NC" "$HINT" "$(cut_to "$foot" "$(( w - ${#left} ))")" "$NC"
   printf '\033[J'
   # A completion is acknowledged only after this snapshot was drawn on DETAIL's terminal.
-  if [ -t 1 ] && [ "$visible" = 1 ] && [ "${UNSEEN[$a]}" = 1 ] && [[ "${END[$a]}" =~ ^[0-9]+[.][0-9]{9}$ ]]; then
+  if [ -t 1 ] && [ "$visible" = 1 ] && [ "${UNSEEN[$a]}" = 1 ] && [[ "${TASK[$a]}" =~ ^[0-9]+$ ]] && [[ "${END[$a]}" =~ ^[0-9]+[.][0-9]{9}$ ]]; then
     local seen_tmp
     seen_tmp=$(mktemp "$run/.seen.XXXXXX") && {
       printf '%s\n' "${END[$a]}" > "$seen_tmp" && mv -f -- "$seen_tmp" "$run/$a.${TASK[$a]}.seen"
@@ -570,8 +570,8 @@ while :; do
     fi
   fi
   # redraw only when something changed (or every second while running: the clock moves)
-  new="$agent $(stat -c '%s %y' "$run/$agent.status" "$run/$agent.log" "$run/$agent.cur" "$run/$agent.phases" "$run/verdicts.jsonl" 2>/dev/null | tr '\n' ' ')$(size cols)x$(size lines)"
-  [ "$detail" = 1 ] && new+=" ${ST[$agent]} ${Q[$agent]} ${ROLE[$agent]} ${MODEL[$agent]} ${END[$agent]} ${UNSEEN[$agent]} $visible"
+  new="$agent $(stat -c '%s %y' "$run/$agent.status" "$run/$agent.log" "$run/$agent.cur" "$run/$agent.prompt" "$run/$agent.last.md" "$run/$agent.phases" "$run/verdicts.jsonl" 2>/dev/null | tr '\n' ' ')$(size cols)x$(size lines)"
+  [ "$detail" = 1 ] && new+=" ${TASK[$agent]} ${T0[$agent]} ${OFF[$agent]} ${ST[$agent]} ${Q[$agent]} ${ROLE[$agent]} ${MODEL[$agent]} ${END[$agent]} ${UNSEEN[$agent]} $visible"
   case "$(cat "$run/$agent.status" 2>/dev/null)" in running|stalled) new+=" $(date +%s)" ;; esac
   if [ "$new" != "$sig" ]; then
     # Cache before drawing so a WINCH during the frame can invalidate it.

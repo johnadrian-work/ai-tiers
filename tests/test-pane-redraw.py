@@ -108,5 +108,58 @@ class PaneRedraw(unittest.TestCase):
                 selector.close()
 
 
+class DetailRedraw(unittest.TestCase):
+    def test_task_published_after_snapshot(self):
+        source = (REPO / 'bin/ai-pane').read_text()
+
+        def replace(old, new):
+            nonlocal source
+            updated = source.replace(old, new)
+            self.assertNotEqual(updated, source, f"Missing replacement pattern: {old!r}")
+            source = updated
+
+        # Keep the real renderer and signature logic; control only scheduling and tmux.
+        replace('BIN="$(dirname "$(readlink -f "$0")")"',
+                'BIN="$PANE_TEST_REPO/bin"')
+        replace('load_team; focus; agent=$followed', '''load_team
+    if [ ! -f "$run/codex.cur" ]; then
+      printf '9\\t1\\t0\\n' > "$run/codex.cur"
+      printf 'TASK #9 failed (timeout 600s)\\n' > "$run/codex.log"
+    fi
+    focus; agent=$followed''')
+        replace('while :; do\n  if [ "$roster"', '''tmux() {
+  case "$*" in
+    *session_attached*) echo '1 1 0 1';;
+    *'show -wv @team_pin'*) echo codex;;
+  esac
+}
+tick=0
+while :; do
+  tick=$((tick+1)); [ "$tick" -le 3 ] || break
+  if [ "$roster"''')
+        replace('sleep 1 & wait $!', ':')
+        # Exercise terminal-only acknowledgments while capturing the rendered frame.
+        replace('[ -t 1 ]', 'true')
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory)
+            (run / 'team.env').write_text('codex=review\n')
+            (run / 'codex.status').write_text('failed\n')
+            (run / 'codex.log').touch()
+            script = run / 'pane.sh'
+            script.write_text(source)
+            env = dict(os.environ, HOME=directory, TERM='xterm-256color',
+                       COLUMNS='80', LINES='10', PANE_TEST_REPO=str(REPO))
+            for key in ('TMUX', 'TMUX_PANE', 'AI_THEME'):
+                env.pop(key, None)
+            result = subprocess.run(['bash', str(script), '--detail', str(run)],
+                                    env=env,
+                                    capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('failed · see log', result.stdout)
+            self.assertIn('failed · timeout 600s', result.stdout)
+            self.assertFalse((run / 'codex.-.seen').exists())
+            self.assertTrue((run / 'codex.9.seen').exists())
+
+
 if __name__ == "__main__":
     unittest.main()
