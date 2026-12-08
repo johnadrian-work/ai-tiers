@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.44.1 — 2026-12-07
+
+- Preserve PLAN and ROSTER resize invalidation during rendering, and retry failed ROSTER frames.
+- Preserve DETAIL redraw invalidation when zoom or resize arrives during an in-flight frame.
+- Share bounded tmux assertion polling with preset tests, including zoom checks and pane dumps on timeout.
+- Poll layout assertions until the renderer and client status line are ready, with bounded waits and captured-pane timeout diagnostics.
+- Correct the README clone URL.
+- Trust the checkout directory in GitHub and Forgejo CI, and guard Git installation and trust ordering with regression checks.
+- Rollback: revert the 0.44.1 patch; no data migration is required.
+
 ## 0.44.0 — 2026-12-07
 
 - Generalize the memory API configuration, retaining deprecated environment fallbacks.

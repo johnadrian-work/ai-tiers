@@ -184,7 +184,7 @@ if [ "${1:-}" = "--plan" ]; then
   while :; do
     # %y, not %Y: `[ ]` → `[x]` keeps the size, and a rewrite within the same second was never drawn
     new="$(stat -c '%s %y' "$f" 2>/dev/null) $(size cols)x$(size lines)"
-    if [ "$new" != "$sig" ]; then draw_plan; sig="$new"; fi
+    if [ "$new" != "$sig" ]; then sig="$new"; draw_plan; fi
     sleep 1 & wait $!
   done
 fi
@@ -333,13 +333,15 @@ draw_list() {
   done
   [ -z "$action" ] || signature+=" $now $ct"
   [ "$signature" != "${list_signature:-}" ] || return 0
+  list_signature=$signature
   if {
     for a in "${ORDER[@]}"; do
       printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$a" "${ST[$a]}" "${TASK[$a]}" "${T0[$a]}" "${T1[$a]}" "${Q[$a]}" "${ROLE[$a]}" "${MODEL[$a]}" "${UNSEEN[$a]}" "${PHASE[$a]:-analyzing}"
     done
   } | python3 -I "$BIN/../share/team-render.py" "$run" "$cols" "$rows" "$now" "$focus" "$action" "$ct" "$RUN" "$ATT" "$OK" "$BAD" "$HINT" "$NC" 2>/dev/null; then
-    list_signature=$signature
+    :
   else
+    list_signature=""
     printf '\033[H%s%.*s%s\033[K\033[J' "$BAD" "$cols" 'TEAM render failed; retrying' "$NC"
   fi
   local active=0 att=0 lbl
@@ -553,7 +555,7 @@ draw_detail() {  # the followed agent: border label + colour, 1-2 lines of the t
 trap 'printf "\033[?25h"' EXIT
 printf '\033[?25l'    # no blinking cursor in a read-only panel
 sig=""; followed=""; follow_since=0
-trap 'sig=""' WINCH   # force a redraw at the new size
+trap 'sig=""; list_signature=""' WINCH   # force a redraw at the new size
 while :; do
   if [ "$roster" = 1 ]; then draw_list; sleep 1 & wait $!; continue; fi
   if [ "$detail" = 1 ]; then
@@ -571,6 +573,11 @@ while :; do
   new="$agent $(stat -c '%s %y' "$run/$agent.status" "$run/$agent.log" "$run/$agent.cur" "$run/$agent.phases" "$run/verdicts.jsonl" 2>/dev/null | tr '\n' ' ')$(size cols)x$(size lines)"
   [ "$detail" = 1 ] && new+=" ${ST[$agent]} ${Q[$agent]} ${ROLE[$agent]} ${MODEL[$agent]} ${END[$agent]} ${UNSEEN[$agent]} $visible"
   case "$(cat "$run/$agent.status" 2>/dev/null)" in running|stalled) new+=" $(date +%s)" ;; esac
-  if [ "$new" != "$sig" ]; then printf '\033[H'; if [ "$detail" = 1 ]; then draw_detail; else draw; fi; sig="$new"; fi
+  if [ "$new" != "$sig" ]; then
+    # Cache before drawing so a WINCH during the frame can invalidate it.
+    sig="$new"
+    printf '\033[H'
+    if [ "$detail" = 1 ]; then draw_detail; else draw; fi
+  fi
   sleep 1 & wait $!
 done
