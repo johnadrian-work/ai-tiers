@@ -79,6 +79,7 @@ Use Ubuntu 24.04 or newer, either directly or inside WSL2. Run these commands in
    ```
 
    Required versions: Bash 5+, tmux 3.3+, Python 3.11+. The installer does not download packages or AI tools.
+   In a container where you are root and sudo is not installed, run the same commands without sudo.
 
 2. **Clone the repository and link the commands.**
 
@@ -127,6 +128,8 @@ Use Ubuntu 24.04 or newer, either directly or inside WSL2. Run these commands in
    ai init
    ai doctor
    ```
+
+   Without any AI tool installed, ai doctor exits 1 and names the missing Claude Code CLI; this is expected.
 
    For the minimum setup, answer **n** for Codex, Antigravity, and Qwen; **y** for `w1`; **n** for `w2`–`w4`.
    Press Enter to keep the sandbox on.

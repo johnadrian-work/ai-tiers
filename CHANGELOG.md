@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.45.1 — 2026-12-12
+
+- Explain system package installation in root containers without sudo and expected doctor failure when AI tools are missing.
+- Clarify that team mode requires authenticated workers only for delegated tasks and supports Claude Code solo sessions.
+- Rollback: revert the 0.45.1 documentation and help patch; no runtime behavior or data formats change.
+
 ## 0.45.0 — 2026-12-12
 
 - Add numbered first-run instructions, account requirements, minimum setup, and recovery actions.

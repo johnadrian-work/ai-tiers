@@ -17,7 +17,7 @@ Usage: ai team [project_dir]
        ai-team [project_dir]
 
 Start an interactive team in an existing project directory (default: current directory).
-Requires tmux and Claude Code plus an enabled, authenticated worker.
+Requires tmux and Claude Code; authenticated workers are needed only for delegated tasks.
 Run ai init, then ai doctor before your first team.
 Select workers, press Enter for automatic roles, then enter a non-empty brief.
 With no selected workers, Claude Code starts solo.
