@@ -90,6 +90,7 @@ for direct in stats tokens status claude; do
   direct_out=$("$AI" "$direct" </dev/null 2>&1)
   hasnt "banner: ai $direct stays without a logo" "$direct_out" '█▀▀'
 done
+has "menu: Claude shows installed" "$out" "claude .*installed"
 hasnt "menu omits row [T6]" "$out" "\[T6\]"
 has   "menu: T3 balance from valid JSON (\$7.50)" "$out" "deepseek .*\$7.50"
 out=$(CURL_MODE=badjson menu '\n\n'); has "menu: unexpected JSON shows T3 DOWN" "$out" "deepseek .*DOWN"
@@ -140,6 +141,18 @@ check "Installer does not link __pycache__" "$([ -e "$H2/.local/bin/__pycache__"
 check "Installer removes broken repository links" "$([ -L "$H2/.local/bin/old" ] && echo yes || echo no)" no
 check "Installer preserves foreign links" "$([ -L "$H2/.local/bin/other" ] && echo yes || echo no)" yes
 check "Removed gemini-wrapper.sh stays absent" "$([ -e "$REPO/bin/gemini-wrapper.sh" ] && echo yes || echo no)" no
+
+# Restrict PATH to installer prerequisites, deliberately omitting tmux and flock.
+mkdir -p "$T/install-bin"
+for tool in bash dirname mkdir basename readlink ln cat python3 git curl; do
+  ln -s "$(command -v "$tool")" "$T/install-bin/$tool"
+done
+out=$(HOME="$T/missing-home" PATH="$T/install-bin" /bin/bash "$REPO/install.sh" 2>&1)
+check "Installer succeeds without tmux and flock" "$?" 0
+has "Installer names missing prerequisites" "$out" "Missing system prerequisites: tmux flock"
+has "Installer gives prerequisite package command" "$out" "sudo apt install -y bash tmux python3 git util-linux curl ca-certificates"
+has "Installer still prints next steps" "$out" "Next steps:"
+has "Installer next steps include doctor" "$out" "Run ai doctor"
 
 echo "aix config (static)"
 

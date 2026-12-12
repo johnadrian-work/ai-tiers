@@ -26,7 +26,7 @@ HELP
     exit 0 ;;
 esac
 [ "$#" -le 1 ] || { echo "ai-team: expected one project directory; see ai team --help" >&2; exit 2; }
-project="$(realpath -e -- "${1:-$PWD}")" && [ -d "$project" ] && [ -r "$project" ] && [ -x "$project" ] || {
+project="$(realpath -e -- "${1:-$PWD}" 2>/dev/null)" && [ -d "$project" ] && [ -r "$project" ] && [ -x "$project" ] || {
   echo "ai-team: project directory unavailable: ${1:-$PWD}" >&2
   exit 1
 }

@@ -30,17 +30,17 @@ def settings():
     return env
 
 
-def command(args):
+def command(args, *, stdout_only=False):
     try:
         p = subprocess.run(args, capture_output=True, text=True, timeout=10)
-        return p.returncode == 0, (p.stdout + p.stderr).strip()
+        return p.returncode == 0, (p.stdout if stdout_only else p.stdout + p.stderr).strip()
     except (OSError, subprocess.TimeoutExpired) as exc:
         return False, str(exc)
 
 
 INSTALL_PAGES = {
     'claude': 'https://code.claude.com/docs/en/setup',
-    'codex': 'https://github.com/openai/codex#installation',
+    'codex': 'https://github.com/openai/codex#installing-and-running-codex-cli',
     'agy': 'https://antigravity.google/docs/cli',
     'qwen': 'https://qwenlm.github.io/qwen-code-docs/en/users/quickstart/',
 }
@@ -83,12 +83,15 @@ def doctor(as_json):
                 add('SKIP', 'qwen', 'not configured; set [qwen] url')
                 continue
             if not shutil.which(cli):
-                add('FAIL', agent, 'CLI not on PATH', f'Install {cli}: {INSTALL_PAGES[cli]}; then export PATH="$HOME/.local/bin:$PATH".')
+                hint = ('export PATH="$HOME/.local/bin:$PATH"' if cli in ('claude', 'agy') else
+                        f'add the {cli} installation directory to PATH')
+                add('FAIL', agent, 'CLI not on PATH', f'Install {cli}: {INSTALL_PAGES[cli]}; then {hint}.')
                 continue
             ok, version = command([cli, '--version'])
             add('PASS' if ok else 'FAIL', agent + ' version', version, f'Reinstall from {INSTALL_PAGES[cli]}; run {cli} --version.')
             if cli in ('claude', 'codex'):
-                ok, detail = command([cli, *(['auth', 'status'] if cli == 'claude' else ['login', 'status'])])
+                ok, detail = command([cli, *(['auth', 'status'] if cli == 'claude' else ['login', 'status'])],
+                                     stdout_only=cli == 'claude')
                 if cli == 'codex':
                     token = Path(env.get('CODEX_HOME') or Path.home() / '.codex') / 'auth.json'
                     ok = ok and token.is_file() and token.stat().st_size > 0
@@ -114,7 +117,13 @@ def doctor(as_json):
                         detail += ' (' + ', '.join(labels) + ')'
                 if cli == 'codex':
                     detail = 'logged in' if ok else 'not logged in'
-                add('PASS' if ok else 'FAIL', agent + ' login', detail, f'Run {cli} ' + ('auth login (or run claude, then /login).' if cli == 'claude' else 'login.'))
+                fix = f'Run {cli} ' + ('auth login (or run claude, then /login).' if cli == 'claude' else 'login.')
+                if (cli == 'claude' and agent.startswith('w') and env['AI_SANDBOX'] == '1'
+                        and auth.get('apiKeySource') == 'ANTHROPIC_API_KEY'):
+                    ok = False
+                    detail = 'ANTHROPIC_API_KEY is stripped from sandboxed workers'
+                    fix = 'Run claude auth login (or run claude, then /login) to save a login for w1-w4.'
+                add('PASS' if ok else 'FAIL', agent + ' login', detail, fix)
             elif cli == 'agy':
                 tokens = [Path.home() / name / 'oauth_creds.json'
                           for name in ('.gemini/antigravity-cli', '.antigravitycli')]
@@ -149,11 +158,6 @@ def init(non_interactive):
         print(f'Existing file left untouched: {path}. Compare with docs/CONFIG.md using diff -u.')
     else:
         workers = [name for name in ('codex', 'agy', 'qwen') if shutil.which(name)]
-        if non_interactive:
-            print('Enabled installed worker CLIs: ' + ', '.join(workers) if workers else
-                  'No worker CLIs found. No workers enabled; install a worker, then edit workers in config.toml. '
-                  'Alternatively, enable w1 to reuse Claude Code.')
-            print('Installation does not confirm login or local model readiness. Run ai doctor.')
         sandbox = True
         if not non_interactive:
             print('Claude Code is the required lead. Workers w1-w4 reuse its installation and login.')
@@ -193,6 +197,12 @@ def init(non_interactive):
             return 1
         else:
             print(f'Created {path}')
+            if non_interactive:
+                print('Enabled installed worker CLIs: ' + ', '.join(workers) if workers else
+                      'No worker CLIs found. No workers enabled; install a worker, then edit workers in config.toml. '
+                      'Alternatively, enable w1 to reuse Claude Code.')
+                print('Installation does not confirm login or local model readiness. Run ai doctor.')
+
     print('Next: ai doctor (resolve each FAIL before starting)\ncd <your repo> && ai team')
     return 0
 

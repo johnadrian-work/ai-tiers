@@ -95,7 +95,7 @@ Revert the 0.42.0 patch to restore the previous launcher. Configuration and hook
 
 Sandbox is on by default. It blocks worker network access, MCP, browser access, and writes outside permitted paths where CLI/OS isolation is supported. Antigravity (agy) and Qwen have no OS-level isolation equivalent to Codex; their plan modes are not a security boundary. Set `sandbox = false` in `~/.config/ai-tiers/config.toml` to use free mode. `AI_SANDBOX=0` overrides the file for one invocation.
 
-Run `ai init` for a commented configuration template. Use `--non-interactive` for defaults. Existing files are never overwritten.
+Run `ai init` for a commented configuration template. Use `--non-interactive` to enable only installed `codex`, `agy`, and `qwen` CLIs, or an empty worker list. Existing files are never overwritten.
 Run `ai doctor` to check dependencies and enabled workers. Use `--json` for machine-readable results.
 Run `ai team [dir]` to start a team in the specified directory.
 
