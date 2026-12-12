@@ -1,5 +1,7 @@
 # ai-tiers
 
+**First visit?** Follow [Getting started](#getting-started) for packages, accounts, login, and your first team.
+
 ai-tiers is a terminal harness for AI coding agents. It does two things:
 
 - **One launcher (`ai`).** One menu launches the supported AI coding tools by tier, from paid cloud models to free local models.
@@ -65,51 +67,114 @@ These are the tiers in the `ai` menu. Local tiers have no provider token fees an
   - or headless Claude workers (`w1`–`w4`, enabled in config)
 - **Optional:** `fzf` (interactive project and role pickers), `lazygit` (`prefix g` Git drawer), `opencode` and `ollama` (for OpenRouter and local Ollama solo tiers), `cargo` (only if building the optional `aix` companion binary).
 
-## Quickstart
+## Getting started
 
-1. **Clone and install** (idempotent: symlinks `bin/*` into `~/.local/bin/`):
+Use Ubuntu 24.04 or newer, either directly or inside WSL2. Run these commands in the Ubuntu terminal, not PowerShell.
+
+1. **Install the system packages.**
+
+   ```bash
+   sudo apt update
+   sudo apt install -y bash tmux python3 git util-linux curl ca-certificates
+   ```
+
+   Required versions: Bash 5+, tmux 3.3+, Python 3.11+. The installer does not download packages or AI tools.
+
+2. **Clone the repository and link the commands.**
 
    ```bash
    git clone https://github.com/johnadrian-work/ai-tiers.git
    cd ai-tiers
    ./install.sh
+   export PATH="$HOME/.local/bin:$PATH"
+   ai --help
    ```
 
-   Ensure `~/.local/bin` is on your `PATH`.
+   Add the same `export PATH="$HOME/.local/bin:$PATH"` line to `~/.bashrc` for future Bash sessions.
+   Keep the checkout: the installed commands are links into it.
 
-2. **Log in to Claude Code and at least one worker CLI:**
+3. **Accounts: what you need and when.**
+
+   ai-tiers is free MIT software. AI providers can charge separately.
+   Set up Claude Code before your first team. Set up other tools only when you choose their workers or solo tiers.
+   Installer links below are the vendors' instructions; ai-tiers does not bundle these CLIs.
+
+   | Tool | Account or key | Cost | Install | Log in or configure | Check |
+   | --- | --- | --- | --- | --- | --- |
+   | Claude Code (`claude`), required lead; also `w1`–`w4` | Anthropic subscription with Claude Code access, or Anthropic API billing | Subscription limits or API usage charges | [Official installation](https://code.claude.com/docs/en/setup) | Run `claude`, then type `/login` and follow the browser flow. CLI alternative: `claude auth login`. | `claude --version`; `claude auth status`; `ai doctor` |
+   | Codex (`codex`), optional worker | ChatGPT subscription with Codex access | Subscription limits apply; API billing is separate | [Official installation](https://github.com/openai/codex#installation) | `codex login` | `codex --version`; `codex login status`; `ai doctor` |
+   | Antigravity (`agy`), optional worker | Google account | Free quota or paid plan; check [current availability](https://antigravity.google/docs/cli) | [Official CLI installation](https://antigravity.google/docs/cli) | Run `agy` interactively and complete Google login. | `agy --version`; `ai doctor` checks the token file only, not its validity. |
+   | Qwen local, optional | No provider account for a local model | No provider fee; requires local compute and model storage | [Qwen Code installation](https://qwenlm.github.io/qwen-code-docs/en/users/quickstart/) for team `qwen`; [OpenCode installation](https://opencode.ai/docs/) and [Ollama installation](https://docs.ollama.com/quickstart) for solo `ai qwen` | Solo: `ollama pull qwen2.5-coder:14b`, then `ai qwen`. Team: run an OpenAI-compatible local server; set `[qwen] url` and `model` in config. No browser login. | Solo: `ollama list`. Team: `curl -fsS <your-url>/models`, then `ai doctor`. |
+   | OpenRouter solo tiers, optional | OpenRouter account and API key | Per-token charges; varies by model | [OpenCode installation](https://opencode.ai/docs/) | Create a key in [OpenRouter settings](https://openrouter.ai/settings/keys). Run `export OPENROUTER_API_KEY="your-key"`, or put `OPENROUTER_API_KEY=...` in a private env file and set `env_file` in config. | `opencode --version`; `ai` shows provider status/credit. |
+
+   For team Codex, `codex login` must create a non-empty `${CODEX_HOME:-~/.codex}/auth.json`.
+   An exported `OPENAI_API_KEY` alone does not enable this worker: sandboxed team workers strip inherited API keys.
+   For local team Qwen, the default model ID is `qwen-35b-agent`; change it to an ID returned by your server.
+   The launcher supplies `OPENAI_BASE_URL`, `OPENAI_MODEL`, and the placeholder `OPENAI_API_KEY=local` to Qwen Code.
+   See [configuration](docs/CONFIG.md) for `QWEN_LOCAL_URL`, `QWEN_LOCAL_MODEL`, and private env files.
+
+4. **Choose the minimum working setup: Claude Code plus one worker.**
+
+   The easiest worker is `w1`: it reuses your Claude Code installation and login. No second provider account is needed.
+   Both lead and worker consume your Anthropic allowance.
+   For a separate provider, install Codex and complete `codex login` before enabling it.
+   Leave optional tools disabled until you need them.
+
+5. **Choose workers and check readiness.**
 
    ```bash
-   claude auth login
-   codex login          # creates ~/.codex/auth.json (required for team mode)
-   # Optional: run `agy` once interactively in a real terminal for OAuth login
+   ai init
+   ai doctor
    ```
 
-   `codex login` is required for `ai team`: `bin/ai-team` checks for `${CODEX_HOME:-~/.codex}/auth.json`, and sandboxed workers strip `OPENAI_API_KEY` via `env -i`. Exporting `OPENAI_API_KEY` is only passed through when invoking `ai codex` directly in solo mode (and does not satisfy the `ai team` login check).
+   For the minimum setup, answer **n** for Codex, Antigravity, and Qwen; **y** for `w1`; **n** for `w2`–`w4`.
+   Press Enter to keep the sandbox on.
+   `ai init` creates `~/.config/ai-tiers/config.toml` and never overwrites an existing file.
+   If the file exists, edit its `workers` list directly.
 
-3. **Create a default configuration and verify your environment:**
+   Resolve every `FAIL` using its printed command or URL, then rerun `ai doctor`.
+   `PASS` confirms a check; `WARN` means unverified; `SKIP` means not checked.
+   Antigravity's token-file warning does not prove login works. Test `agy` interactively.
+   An unconfigured Qwen endpoint is skipped; configure it before selecting Qwen for a team.
+
+   For automation, `ai init --non-interactive` enables only installed `codex`, `agy`, and `qwen` CLIs.
+   It enables none when those CLIs are absent. It does not confirm their login or model readiness.
+   Use `ai doctor --json` for structured diagnostics.
+
+6. **Run a tiny first task in a Git repository.**
 
    ```bash
-   ai init              # writes ~/.config/ai-tiers/config.toml (never overwrites)
-   ai doctor            # checks OS, tools, config, enabled workers, and logins
-   ```
-
-   Use `ai init --non-interactive` to accept defaults (`sandbox = true`, `workers = ["codex", "agy"]`) without prompts, and `ai doctor --json` for machine-readable output.
-
-4. **Start a team in any Git repository:**
-
-   ```bash
-   cd /path/to/your-repo
+   cd /path/to/any-git-repo
    ai team
    ```
 
-   Select the workers, choose `[a]uto` or `[m]anual` roles, and enter a brief — for example:
+   Use a repository you can experiment with. Select your worker by number if it is not already marked `[x]`.
+   `[-]` means unavailable; its reason appears beside it. Press Enter to continue.
+   With no selected workers, Claude starts solo.
+   Press Enter for automatic roles. At the brief prompt, type:
 
    ```text
-   Review the authentication middleware for token expiry and error-handling edge cases, add regression tests in an isolated patch, and verify the test suite passes.
+   Ask one worker to review README.md for one unclear instruction. Show the suggested wording. Do not edit files until I approve.
    ```
 
-   Claude builds a plan, dispatches workers via `ai-task`, cross-checks claims and patches with `ai-verdict`, writes a conclusion, and asks before integrating patches into your working tree. Type `/exit` in the Claude pane to close the team session.
+   Do not submit an empty brief unless the repository has `todos.md`.
+   The tmux workspace opens with Claude, a plan, team status, and worker detail.
+   While workers run, watch their status and logs. A quiet worker may still be processing.
+   Read Claude's proposal in the CLAUDE pane. Type approval there only after reviewing the proposed change.
+   Respond to any Claude Code permission prompt using its displayed choices.
+   Type `/exit` in that pane to end the run.
+   `Ctrl-b d` detaches while work continues; use `tmux attach` to return.
+   See [team controls](docs/TEAM_MODE.md) for pane navigation.
+
+### If something fails
+
+| Symptom | Next action |
+| --- | --- |
+| `ai: command not found` after installation | Run `export PATH="$HOME/.local/bin:$PATH"`. Add it to `~/.bashrc`, then run `ai --help`. |
+| A system tool is missing or too old | Repeat step 1 on Ubuntu 24.04 or newer. Run `ai doctor` to check versions. |
+| Claude is installed but doctor reports `not logged in` | Run `claude`, type `/login`, and finish authentication. The menu's `installed` label confirms installation only. |
+| Codex shows `not logged in` despite `OPENAI_API_KEY` | Run `codex login`, then `codex login status` and `ai doctor`. Use the same `CODEX_HOME` throughout. |
+| No worker is usable, or team starts Claude solo | Edit `workers = ["w1"]` in config for the minimum setup. Run `ai doctor`, then `ai team`. For Qwen, start its server and configure the model first. |
 
 ## Permissions and sandbox
 

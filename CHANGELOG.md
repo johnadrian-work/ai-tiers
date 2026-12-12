@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.45.0 — 2026-12-12
+
+- Add numbered first-run instructions, account requirements, minimum setup, and recovery actions.
+- Print installer prerequisites and next steps without downloading packages.
+- Require explicit Claude authentication and a Codex auth file plus successful login status in doctor.
+- Enable only installed worker CLIs during non-interactive initialization.
+- Handle team help without configuration side effects and reject invalid directories before prompts.
+- Label the Claude menu probe as installed rather than authenticated.
+- Rollback: revert the 0.45.0 patch; this restores permissive auth diagnostics and previous onboarding defaults. No data migration is required.
+
 ## 0.44.3 — 2026-12-12
 
 - Explain the launcher tiers and human-led team workflow at the top of the README.

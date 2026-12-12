@@ -9,6 +9,27 @@
 # <agent>.log, <agent>.last.md, conclusion.md — outside the repo, never committed.
 
 set -uo pipefail
+# Handle help and invalid directories before loading user configuration or probing agents.
+case "${1:-}" in
+  -h|--help)
+    cat <<'HELP'
+Usage: ai team [project_dir]
+       ai-team [project_dir]
+
+Start an interactive team in an existing project directory (default: current directory).
+Requires tmux and Claude Code plus an enabled, authenticated worker.
+Run ai init, then ai doctor before your first team.
+Select workers, press Enter for automatic roles, then enter a non-empty brief.
+With no selected workers, Claude Code starts solo.
+Type /exit in the Claude pane to end the session.
+HELP
+    exit 0 ;;
+esac
+[ "$#" -le 1 ] || { echo "ai-team: expected one project directory; see ai team --help" >&2; exit 2; }
+project="$(realpath -e -- "${1:-$PWD}")" && [ -d "$project" ] && [ -r "$project" ] && [ -x "$project" ] || {
+  echo "ai-team: project directory unavailable: ${1:-$PWD}" >&2
+  exit 1
+}
 # shellcheck source=../share/config.sh
 . "$(dirname "$(readlink -f "$0")")/../share/config.sh" || exit 2
 ai_load_config || exit 2
@@ -22,7 +43,6 @@ case "${AI_SANDBOX-1}" in 0|1) ;; *) echo "ai-team: AI_SANDBOX must be 0 or 1" >
 q() { printf '%q' "$1"; }
 
 BIN="$(dirname "$(readlink -f "$0")")"
-project="$(realpath "${1:-$PWD}")"
 name="$(basename "$project")"
 # the name becomes the run dir, and the run dir is in every pane command and in the resize hook. A control
 # character in it (tab, newline) is written by %q as $'…', which the /bin/sh behind tmux `run-shell` does not

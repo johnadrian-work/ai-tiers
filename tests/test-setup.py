@@ -27,6 +27,12 @@ class SetupTests(unittest.TestCase):
                 body = '#!/bin/sh\nif [ "$1" = --version ]; then echo "bash 5.3"; else exec /bin/bash "$@"; fi\n'
             (self.bin / name).write_text(body)
             (self.bin / name).chmod(0o755)
+        (self.bin / 'claude').write_text(
+            '#!/bin/sh\nif [ "$1" = --version ]; then echo "claude 1.0"; '
+            """else echo '{"loggedIn":true}'; fi\n""")
+        codex_token = self.home / '.codex/auth.json'
+        codex_token.parent.mkdir()
+        codex_token.write_text('{}')
         token = self.home / '.antigravitycli/oauth_creds.json'
         token.parent.mkdir()
         token.write_text('{}')
@@ -67,7 +73,9 @@ class SetupTests(unittest.TestCase):
                  ('private@example.com private-org-id', 1, 'not logged in'),
                  (json.dumps(dict(auth, authMethod='private@example.com',
                                   subscriptionType='private-org-id')), 0, 'logged in'),
-                 ('[]', 0, 'logged in')]
+                 ('[]', 0, 'not logged in'),
+                 ('{}', 0, 'not logged in'),
+                 ('invalid JSON', 0, 'not logged in')]
         for raw, code, expected in cases:
             (self.bin / 'claude').write_text(
                 '#!/bin/sh\nif [ "$1" = --version ]; then echo "claude 1.0"; '
@@ -96,6 +104,76 @@ class SetupTests(unittest.TestCase):
                     self.assertIn('not logged in' if code else 'logged in', p.stdout)
                     self.assertNotIn('private@example.com', p.stdout + p.stderr)
                     self.assertNotIn('private-account-id', p.stdout + p.stderr)
+
+    def test_codex_environment_key_does_not_replace_team_auth(self):
+        self.config('workers = ["codex"]')
+        self.env['OPENAI_API_KEY'] = 'test-not-a-real-key'
+        token = self.home / '.codex/auth.json'
+        token.unlink()
+        for content in (None, ''):
+            if content is not None:
+                token.write_text(content)
+            p = self.run_ai('doctor', '--json')
+            self.assertEqual(p.returncode, 1)
+            check = next(c for c in json.loads(p.stdout) if c['name'] == 'codex login')
+            self.assertEqual(check['status'], 'FAIL')
+            self.assertIn('codex login', check['fix'])
+        custom = self.home / 'custom-codex'
+        custom.mkdir()
+        (custom / 'auth.json').write_text('{}')
+        self.env['CODEX_HOME'] = str(custom)
+        self.assertEqual(self.run_ai('doctor').returncode, 0)
+
+    def test_non_interactive_workers_follow_installed_clis(self):
+        for enabled in (['codex', 'agy', 'qwen'], ['codex', 'qwen'], []):
+            for name in ('codex', 'agy', 'qwen'):
+                if name not in enabled:
+                    (self.bin / name).unlink(missing_ok=True)
+            self.path.unlink(missing_ok=True)
+            p = self.run_ai('init', '--non-interactive')
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn('workers = ' + json.dumps(enabled), self.path.read_text())
+            self.assertIn('Run ai doctor', p.stdout)
+            if not enabled:
+                self.assertIn('No worker CLIs found', p.stdout)
+
+    def test_doctor_system_failure_has_package_command(self):
+        self.config('workers = []')
+        (self.bin / 'flock').unlink()
+        p = self.run_ai('doctor', '--json')
+        check = next(c for c in json.loads(p.stdout) if c['name'] == 'flock')
+        self.assertEqual(check['status'], 'FAIL')
+        self.assertIn('sudo apt install -y util-linux', check['fix'])
+
+    def test_team_help_and_invalid_path_have_no_side_effects(self):
+        import sys
+        (self.bin / 'python3').unlink()
+        (self.bin / 'python3').symlink_to(sys.executable)
+        self.env['PATH'] += ':/usr/bin:/bin'
+        marker = self.home / 'sourced'
+        env_file = self.home / 'keys'
+        env_file.write_text(f'/usr/bin/touch {marker}\n')
+        self.config(f'env_file = "{env_file}"')
+        for script, prefix in (('ai-team', []), ('ai', ['team'])):
+            for flag in ('--help', '-h'):
+                with self.subTest(script=script, flag=flag):
+                    p = self.run_ai(script, *prefix, flag)
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    self.assertIn('Usage:', p.stdout)
+                    self.assertNotIn('number = toggle', p.stdout)
+                    self.assertFalse(marker.exists())
+                    self.assertFalse((self.home / '.ai-runs').exists())
+        for config_text in (f'env_file = "{env_file}"', 'sandbox = "invalid"'):
+            self.config(config_text)
+            for script, prefix in (('ai-team', []), ('ai', ['team'])):
+                for target in (str(self.home / 'missing'), str(env_file)):
+                    p = self.run_ai(script, *prefix, target)
+                    self.assertNotEqual(p.returncode, 0)
+                    self.assertIn('project directory unavailable', p.stderr)
+                    self.assertNotIn('number = toggle', p.stdout)
+                    self.assertNotIn('invalid config', p.stderr)
+                    self.assertFalse(marker.exists())
+                    self.assertFalse((self.home / '.ai-runs').exists())
 
     def test_qwen(self):
         self.config('workers = ["qwen"]')

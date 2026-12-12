@@ -16,6 +16,16 @@
 # Any other first argument is an error (rc 2) — it used to fall through into the menu.
 
 case "${1:-}" in
+  team)
+    if [[ "${2:-}" = --help || "${2:-}" = -h ]]; then
+      exec "$(dirname "$(readlink -f "$0")")/ai-team" "${2}"
+    fi
+    # Reject invalid input before a configured env_file can execute shell commands.
+    [ "$#" -le 2 ] || { echo "ai-team: expected one project directory; see ai team --help" >&2; exit 2; }
+    [ -d "${2:-$PWD}" ] && [ -r "${2:-$PWD}" ] && [ -x "${2:-$PWD}" ] || {
+      echo "ai-team: project directory unavailable: ${2:-$PWD}" >&2
+      exit 1
+    } ;;
   doctor|init) exec python3 -I "$(dirname "$(readlink -f "$0")")/../share/setup.py" "$@" ;;
 esac
 
@@ -103,7 +113,7 @@ BANNER='\033[38;5;87m'  # bright cyan
 RULE='\033[38;5;240m'   # dim grey
 
 # --- Status probes ---
-check_claude()   { command -v claude   >/dev/null && echo "OK" || echo "MISSING"; }
+check_claude()   { command -v claude   >/dev/null && echo "installed" || echo "MISSING"; }
 check_opencode() { command -v opencode >/dev/null && echo "OK" || echo "MISSING"; }
 # Antigravity (agy): MISSING if no binary, NO LOGIN if installed but not authenticated,
 # else OK. Login state inferred from the appDataDir token store (~/.gemini/antigravity-cli).
