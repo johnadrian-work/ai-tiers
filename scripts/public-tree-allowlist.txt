@@ -17,3 +17,9 @@ tools/aix/src/memory_api.rs | private-term | CUGET_API_URL | Deprecated compatib
 tools/aix/src/memory_api.rs | private-term | CUGET_API_KEY | Deprecated compatibility identifier.
 tools/aix/tests/memory_api_config.rs | private-term | CUGET_API_URL | Deprecated compatibility identifier.
 tools/aix/tests/memory_api_config.rs | private-term | CUGET_API_KEY | Deprecated compatibility identifier.
+docs/media/aitiers-config.webp | binary | binary | Reviewed README media asset.
+docs/media/aitiers-demo.gif | binary | binary | Reviewed README media asset.
+docs/media/aitiers-demo.mp4 | binary | binary | Reviewed README media asset.
+docs/media/aitiers-hero.webp | binary | binary | Reviewed README media asset.
+docs/media/aitiers-lifecycle.webp | binary | binary | Reviewed README media asset.
+docs/media/aitiers-team.webp | binary | binary | Reviewed README media asset.

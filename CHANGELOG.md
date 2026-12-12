@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.44.3 — 2026-12-12
+
+- Explain the launcher tiers and human-led team workflow at the top of the README.
+- Add reviewed screenshots, labeled design concepts, a demo recording, and a lightweight animated preview.
+- Allowlist the exact media paths for the public-tree hygiene check.
+- Rollback: revert the 0.44.3 documentation and media patch; no runtime behavior or data formats change.
+
 ## 0.44.2 — 2026-12-08
 
 - Redraw DETAIL when task snapshot fields, prompts, or final answers change; acknowledge only numeric tasks.

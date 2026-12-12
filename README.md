@@ -1,22 +1,58 @@
 # ai-tiers
 
-`ai-tiers` is a terminal launcher and tmux multi-agent team orchestrator that runs your existing AI coding CLIs in **solo mode** or **team mode**.
+ai-tiers is a terminal harness for AI coding agents. It does two things:
 
-- **Solo mode** (`ai`, `ai claude`, `ai codex`, `ai antigravity`, `ai deepseek`, ...): pick a project and launch one CLI directly with status checks and shortcuts.
-- **Team mode** (`ai team [dir]`): Claude Code plans, dispatches tasks to worker CLIs (`codex`, `agy`, `qwen`, or headless Claude workers `w1`–`w4`) in isolated Git worktrees, cross-checks claims and patches with independent verdicts, and asks before applying changes.
+- **One launcher (`ai`).** One menu launches the supported AI coding tools by tier, from paid cloud models to free local models.
+- **A team workflow (`ai team`).** Claude Code becomes the project lead: it plans work and assigns roles to Codex, Antigravity, and local Qwen workers. Workers run in parallel. Claude is instructed to have a different agent check every patch and each claim it relies on. It records a verdict per checked claim: **confirmed**, **partial**, or **rejected**. It then asks for human approval and applies patches only after the human says yes.
 
-```text
-┌─ BRIEF · full width ───────────────────────────────────────────────┐
-│ word-wrapped brief (up to 3 rows; prefix b opens full text)        │
-├─ PLAN · 2/5 ───────────────────────────────────────────────────────┤
-│ ✓ previous · ● current ← now                                       │
-├─ CLAUDE · orchestrator ────────┬─ TEAM ────────────────────────────┤
-│ plans, dispatches, verifies    │ ACT NOW when attention is needed  │
-│                                │ AGENT STATE PHASE TASK … VERDICT  │
-│                                ├─ DETAIL ──────────────────────────┤
-│                                │ task · phases · NOW · result      │
-└────────────────────────────────┴───────────────────────────────────┘
-```
+Live tmux panels show the **PLAN**, **TEAM**, and task **DETAIL** alongside Claude. Write tasks (`--write`) use isolated Git worktrees. Saved runs preserve logs, patches, and verdicts; `ai stats` reports per-agent precision with claim counts.
+
+**Why:** One agent checking another can catch mistakes a single agent misses. The human stays the decision maker. Review and approval are orchestrator instructions, not a mechanically enforced integration gate.
+
+![First 15 seconds of a real ai-tiers screen recording on a demo repository](docs/media/aitiers-demo.gif)
+
+[Watch or download the full 30-second demo (MP4)](docs/media/aitiers-demo.mp4). The animation previews the recording; GitHub does not play repository MP4 files inline.
+
+## Available tiers
+
+These are the tiers in the `ai` menu. Local tiers have no provider token fees and require your own hardware and server.
+
+| Tier | Tool or model | How it runs |
+|---|---|---|
+| T1 | Claude Code | Native subscription CLI |
+| T2 | Antigravity | Native Google CLI |
+| T3 / T3+ | DeepSeek V4 Flash / Pro | OpenRouter through OpenCode |
+| T4 | Qwen 2.5 Coder 14B | Local Ollama through OpenCode |
+| T4+ | Configured local Qwen model | Local server through OpenCode |
+| T5 / T5+ | GPT-5 / GPT-5 Pro | OpenRouter through OpenCode |
+| T7 | Mistral Devstral 2 | OpenRouter through OpenCode |
+| T8 | Codex | Native ChatGPT subscription CLI |
+| T9 | Qwen Code | Native CLI with a configured local endpoint |
+
+`ai gemini` also supports the legacy T2g fallback, which is hidden from the menu. T6 was removed.
+
+## Screens and design references
+
+![Focused team table illustrating agent roles, models, and verdicts](docs/media/aitiers-hero.webp)
+
+**Team table:** A synthetic demo illustrates roles and the three verdict values; the agent names are illustrative.
+
+![Whole team screen with plan, Claude, team roster, and task detail](docs/media/aitiers-team.webp)
+
+**Whole team screen:** An earlier session shows the live tmux layout. Historical project labels and task content are not installation instructions.
+
+<details>
+<summary>Task lifecycle and configurator concept</summary>
+
+![Task lifecycle design reference covering orchestrator, worker, and session states](docs/media/aitiers-lifecycle.webp)
+
+**Task lifecycle:** This historical design reference mixes implemented states with proposals marked `NEW` and mockups. Some labels predate the current version. See [Team mode](docs/TEAM_MODE.md) for current behavior.
+
+![Figma concept for a terminal configurator](docs/media/aitiers-config.webp)
+
+**Configurator:** This was drawn in Figma and is not built. Configure the current tool through [`config.toml`](docs/CONFIG.md), not the pictured controls.
+
+</details>
 
 ## Requirements
 
