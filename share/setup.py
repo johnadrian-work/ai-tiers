@@ -30,21 +30,31 @@ def settings():
     return env
 
 
-def command(args):
+def command(args, *, stdout_only=False):
     try:
         p = subprocess.run(args, capture_output=True, text=True, timeout=10)
-        return p.returncode == 0, (p.stdout + p.stderr).strip()
+        return p.returncode == 0, (p.stdout if stdout_only else p.stdout + p.stderr).strip()
     except (OSError, subprocess.TimeoutExpired) as exc:
         return False, str(exc)
 
 
+INSTALL_PAGES = {
+    'claude': 'https://code.claude.com/docs/en/setup',
+    'codex': 'https://github.com/openai/codex#installing-and-running-codex-cli',
+    'agy': 'https://antigravity.google/docs/cli',
+    'qwen': 'https://qwenlm.github.io/qwen-code-docs/en/users/quickstart/',
+}
+
+
 def doctor(as_json):
+    if not as_json:
+        print('Checking tools and enabled workers; each CLI probe can take up to 10 seconds.', flush=True)
     checks = []
 
     def add(status, name, detail, fix=''):
         checks.append(dict(status=status, name=name, detail=" ".join(str(detail).splitlines()), fix=fix))
 
-    add('PASS' if platform.system() == 'Linux' else 'FAIL', 'OS', platform.system(), 'Use Linux.')
+    add('PASS' if platform.system() == 'Linux' else 'FAIL', 'OS', platform.system(), 'Use Ubuntu 24.04 or newer, or Ubuntu in WSL2: https://ubuntu.com/desktop/wsl')
     for name, args, minimum in [('bash', ['--version'], (5,)), ('tmux', ['-V'], (3, 3)),
                                 ('python3', ['--version'], (3, 11)), ('git', ['--version'], ()),
                                 ('flock', ['--version'], ()), ('curl', ['--version'], ())]:
@@ -53,13 +63,13 @@ def doctor(as_json):
         if minimum:
             ok = ok and bool(version) and tuple(map(int, version.groups())) >= minimum
         add('PASS' if ok else 'FAIL', name, text.splitlines()[0] if text else 'not found',
-            f'Install {name}' + (f' >= {".".join(map(str, minimum))}.' if minimum else '.'))
+            f'Run sudo apt update && sudo apt install -y {"util-linux" if name == "flock" else name}; use Ubuntu 24.04 or newer.')
     path = config.config_dir() / 'config.toml'
     try:
         env = settings()
         add('PASS', 'config', str(path) if path.exists() else 'absent; defaults apply')
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
-        add('FAIL', 'config', str(exc), f'Fix {path}; see docs/CONFIG.md.')
+        add('FAIL', 'config', str(exc), f'Edit {path}; see https://github.com/johnadrian-work/ai-tiers/blob/main/docs/CONFIG.md.')
         env = None
     if env is not None:
         agents = ['claude', *dict.fromkeys(env['AI_WORKERS'].split())]
@@ -73,15 +83,18 @@ def doctor(as_json):
                 add('SKIP', 'qwen', 'not configured; set [qwen] url')
                 continue
             if not shutil.which(cli):
-                add('FAIL', agent, 'CLI not on PATH', f'Install {cli} and add it to PATH.')
+                hint = ('export PATH="$HOME/.local/bin:$PATH"' if cli in ('claude', 'agy') else
+                        f'add the {cli} installation directory to PATH')
+                add('FAIL', agent, 'CLI not on PATH', f'Install {cli}: {INSTALL_PAGES[cli]}; then {hint}.')
                 continue
             ok, version = command([cli, '--version'])
-            add('PASS' if ok else 'FAIL', agent + ' version', version, f'Reinstall {cli}; verify {cli} --version.')
+            add('PASS' if ok else 'FAIL', agent + ' version', version, f'Reinstall from {INSTALL_PAGES[cli]}; run {cli} --version.')
             if cli in ('claude', 'codex'):
-                if cli == 'codex' and env.get('OPENAI_API_KEY'):
-                    ok, detail = True, 'OPENAI_API_KEY is set'
-                else:
-                    ok, detail = command([cli, *(['auth', 'status'] if cli == 'claude' else ['login', 'status'])])
+                ok, detail = command([cli, *(['auth', 'status'] if cli == 'claude' else ['login', 'status'])],
+                                     stdout_only=cli == 'claude')
+                if cli == 'codex':
+                    token = Path(env.get('CODEX_HOME') or Path.home() / '.codex') / 'auth.json'
+                    ok = ok and token.is_file() and token.stat().st_size > 0
                 if cli == 'claude':
                     # Never expose raw auth output: it can contain account identifiers.
                     try:
@@ -90,7 +103,7 @@ def doctor(as_json):
                         auth = {}
                     if not isinstance(auth, dict):
                         auth = {}
-                    ok = ok and auth.get('loggedIn', True) is not False
+                    ok = ok and auth.get('loggedIn') is True
                     labels = []
                     for key, allowed in (
                         ('authMethod', ('claude.ai', 'api_key', 'console')),
@@ -104,7 +117,13 @@ def doctor(as_json):
                         detail += ' (' + ', '.join(labels) + ')'
                 if cli == 'codex':
                     detail = 'logged in' if ok else 'not logged in'
-                add('PASS' if ok else 'FAIL', agent + ' login', detail, f'Run {cli} ' + ('auth login.' if cli == 'claude' else 'login.'))
+                fix = f'Run {cli} ' + ('auth login (or run claude, then /login).' if cli == 'claude' else 'login.')
+                if (cli == 'claude' and agent.startswith('w') and env['AI_SANDBOX'] == '1'
+                        and auth.get('apiKeySource') == 'ANTHROPIC_API_KEY'):
+                    ok = False
+                    detail = 'ANTHROPIC_API_KEY is stripped from sandboxed workers'
+                    fix = 'Run claude auth login (or run claude, then /login) to save a login for w1-w4.'
+                add('PASS' if ok else 'FAIL', agent + ' login', detail, fix)
             elif cli == 'agy':
                 tokens = [Path.home() / name / 'oauth_creds.json'
                           for name in ('.gemini/antigravity-cli', '.antigravitycli')]
@@ -119,9 +138,9 @@ def doctor(as_json):
                     with urllib.request.urlopen(url, timeout=5) as response:
                         data = json.load(response)
                     ok = env['QWEN_LOCAL_MODEL'] in [item['id'] for item in data['data']]
-                    add('PASS' if ok else 'FAIL', 'qwen model', env['QWEN_LOCAL_MODEL'], 'Set [qwen] model to an ID returned by GET <url>/models.')
+                    add('PASS' if ok else 'FAIL', 'qwen model', env['QWEN_LOCAL_MODEL'], f'Run curl -fsS {shlex.quote(url)}; set [qwen] model in {path} to a returned ID.')
                 except Exception as exc:
-                    add('FAIL', 'qwen models', str(exc), 'Set [qwen] url to a reachable http or https OpenAI-compatible endpoint.')
+                    add('FAIL', 'qwen models', str(exc), f'Edit {path}: set [qwen] url to your running http(s) OpenAI-compatible server; see https://qwenlm.github.io/qwen-code-docs/en/users/configuration/auth/.')
     if as_json:
         print(json.dumps(checks, indent=2))
     else:
@@ -138,9 +157,11 @@ def init(non_interactive):
     if path.exists():
         print(f'Existing file left untouched: {path}. Compare with docs/CONFIG.md using diff -u.')
     else:
-        workers = ['codex', 'agy']
+        workers = [name for name in ('codex', 'agy', 'qwen') if shutil.which(name)]
         sandbox = True
         if not non_interactive:
+            print('Claude Code is the required lead. Workers w1-w4 reuse its installation and login.')
+            print('Enable only workers you have installed and configured. Enter means no.')
             workers = [name for name in ('codex', 'agy', 'qwen', 'w1', 'w2', 'w3', 'w4')
                        if input(f'Enable {name}? [y/N] ').strip().lower() in ('y', 'yes')]
             sandbox = input('Keep sandbox on? [Y/n] ').strip().lower() not in ('n', 'no')
@@ -176,7 +197,13 @@ def init(non_interactive):
             return 1
         else:
             print(f'Created {path}')
-    print('ai doctor\ncd <your repo> && ai team')
+            if non_interactive:
+                print('Enabled installed worker CLIs: ' + ', '.join(workers) if workers else
+                      'No worker CLIs found. No workers enabled; install a worker, then edit workers in config.toml. '
+                      'Alternatively, enable w1 to reuse Claude Code.')
+                print('Installation does not confirm login or local model readiness. Run ai doctor.')
+
+    print('Next: ai doctor (resolve each FAIL before starting)\ncd <your repo> && ai team')
     return 0
 
 

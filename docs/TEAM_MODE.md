@@ -173,3 +173,9 @@ Free mode passes the user's inherited environment (with internal `AI_*` variable
 - **Multi-line paste in brief prompt:** `read -r -e` captures only the first line on multi-line paste; place long briefs in `todos.md` or pass a single line.
 - **Unseen / verdict atomicity:** `verdicts.jsonl` and `<agent>.log` are appended sequentially under `verdict.lock` (not a cross-file transaction). In `ai-wait`, a crash between writing `result` to stdout and touching `reported` can repeat delivery once.
 - **Testing:** run `tests/test-team.sh`, `tests/test-layout.sh`, `tests/test-presets.sh`, `python3 -I tests/test-config.py`, `python3 -I tests/test-setup.py`, and `python3 -I tests/test-codex-sandbox.py --unit-only`. All suites use local stubs (no network, no API cost).
+
+### Help and invalid paths
+
+`ai team --help` and `ai team -h` print usage and exit successfully without loading user configuration or starting a session.
+`ai-team` validates the project directory before probing workers or prompting for input.
+Missing paths and regular files fail immediately with a non-zero exit status.

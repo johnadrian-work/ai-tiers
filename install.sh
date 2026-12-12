@@ -42,5 +42,23 @@ for dst in "$TARGET_DIR"/*; do
 done
 
 echo ""
-echo "Done. Make sure \$HOME/.local/bin is in PATH."
-echo "Verify: ai --help"
+missing=()
+for prerequisite in bash tmux python3 git flock curl; do
+  command -v "$prerequisite" >/dev/null || missing+=("$prerequisite")
+done
+if [ "${#missing[@]}" -gt 0 ]; then
+  echo "Missing system prerequisites: ${missing[*]}"
+  echo "Run: sudo apt update && sudo apt install -y bash tmux python3 git util-linux curl ca-certificates"
+fi
+cat <<'NEXT'
+Next steps:
+  1. Add commands to this shell: export PATH="$HOME/.local/bin:$PATH"
+     Add the same line to ~/.bashrc for future Bash sessions.
+  2. Install and log in to Claude Code (required lead) and one worker.
+     Accounts and official installers: README.md, Getting started, step 3.
+     Easiest minimum: Claude Code plus w1 (reuses the Claude login).
+  3. Run ai init; choose workers you can use and keep the sandbox on.
+  4. Run ai doctor; resolve each FAIL before starting.
+  5. In a Git repository, run ai team.
+No packages or AI CLIs were downloaded. Run ai doctor to check required versions.
+NEXT

@@ -95,7 +95,7 @@ Revert the 0.42.0 patch to restore the previous launcher. Configuration and hook
 
 Sandbox is on by default. It blocks worker network access, MCP, browser access, and writes outside permitted paths where CLI/OS isolation is supported. Antigravity (agy) and Qwen have no OS-level isolation equivalent to Codex; their plan modes are not a security boundary. Set `sandbox = false` in `~/.config/ai-tiers/config.toml` to use free mode. `AI_SANDBOX=0` overrides the file for one invocation.
 
-Run `ai init` for a commented configuration template. Use `--non-interactive` for defaults. Existing files are never overwritten.
+Run `ai init` for a commented configuration template. Use `--non-interactive` to enable only installed `codex`, `agy`, and `qwen` CLIs, or an empty worker list. Existing files are never overwritten.
 Run `ai doctor` to check dependencies and enabled workers. Use `--json` for machine-readable results.
 Run `ai team [dir]` to start a team in the specified directory.
 
@@ -108,3 +108,13 @@ Deprecated compatibility fallbacks: `CULTERIO_ROOT` for `AI_TIERS_PROJECTS_ROOT`
 Set `AI_MEMORY_API_URL` and `AI_MEMORY_API_KEY` for the optional AIX memory backend.
 There is no default URL or key. Each nonempty value overrides its deprecated environment fallback.
 An empty value uses the fallback. See [AIX Guide](AIX_GUIDE.md) for the HTTP contract.
+
+### First-run configuration
+
+Run `ai init` to choose workers interactively. The command never overwrites an existing configuration.
+For a minimum team, enable `w1` to reuse the required Claude Code installation and login.
+`ai init --non-interactive` enables only installed `codex`, `agy`, and `qwen` CLIs, or an empty list.
+Installation does not confirm authentication or local endpoint readiness. Run `ai doctor` and resolve each failure.
+Doctor requires a non-empty Codex auth file and a successful `codex login status`; an environment API key alone is insufficient.
+Claude authentication must explicitly report `loggedIn: true`.
+The launcher's Claude `installed` label checks only whether its CLI is on PATH.
