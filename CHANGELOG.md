@@ -7,6 +7,8 @@
 - Harden PLAN redraws, concurrent timers, and path redaction; use available DETAIL height for recent actions.
 - Use theme colours for PLAN progress and NOW timestamps, verbs, and objects; honour `NO_COLOR`.
 - Recognize actions after quoted working directories even when Agy omits the command separator.
+- Preserve commands after directory wrappers and share wrapper stripping between PHASE and NOW.
+- Redact bare user homes and paths attached to short flags without consuming shell delimiters.
 - Retain complete worker output in the raw log files.
 - Rollback: revert the 0.46.0 patch and remove `.plan-timing.json` from affected run directories if desired. Existing run files require no migration.
 

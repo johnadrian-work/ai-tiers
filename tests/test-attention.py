@@ -113,7 +113,7 @@ with tempfile.TemporaryDirectory() as tmp:
     env['NO_COLOR'] = '1'
     for mode in ('--plan', '--detail'):
         render(mode)
-        assert not re.search(rb'\x1b\[(?:38|48);', render.raw), (mode, render.raw)
+        assert not re.search(rb'\x1b\[[0-9;]*m', render.raw), (mode, render.raw)
     env.pop('NO_COLOR')
     (run/'plan.md').unlink()
     (run/'agy.phases').unlink()

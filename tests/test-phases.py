@@ -35,6 +35,41 @@ class Phases(unittest.TestCase):
             with self.subTest(line=line): self.assertEqual(phases.phase_of(line), expected)
         self.assertEqual(subprocess.check_output([ROOT/'bin/ai-pane', '--phase', 'unknown'], text=True).strip(), 'analyzing')
 
+    def test_directory_and_home_review_repros(self):
+        home = '/' + 'home' + '/alice'
+        for command, expected in (
+            ('cd /project;pytest;echo done', 'run  pytest;echo done'),
+            ('cd /project&&pytest&&echo done', 'run  pytest&&echo done'),
+            ('cd "' + home + '"/proj && cat a', 'read  a'),
+            ('cd "/project" || echo fail', 'run  cd /project || echo fail'),
+            ('cd "/project" &&', 'run  cd /project &&'),
+            ('cd "/project" ;', 'run  cd /project ;'),
+            ('echo ' + home + '&&echo hi', 'run  echo ~&&echo hi'),
+            ('echo ' + home + '#tag', 'run  echo ~#tag'),
+            ('ls ~alice', 'read  ~'),
+            ('PATH=~alice:/usr/bin', 'run  PATH=~:/usr/bin'),
+            ('git -C' + home + '/proj status', 'run  git -C. status'),
+            ('echo -o' + home + '/secret', 'run  echo -o~/secret'),
+            ('cd "' + home + '/proj"echo foo"' + home + '/secret"',
+             'run  echo foo~/secret'),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(phases.readable_action(command, home + '/proj', home), expected)
+        for command in ('cd /project&&', 'cd /project;', 'cd "/project" &&',
+                        'cd "/project" ;', 'cd "/project" || echo fail'):
+            self.assertEqual(phases.strip_cd(command), command)
+        for delimiter in '& # { }'.split():
+            self.assertEqual(phases.shorten_paths(home + delimiter + 'text', '/project', home),
+                             '~' + delimiter + 'text')
+            self.assertEqual(phases.shorten_paths('~alice' + delimiter + 'text', '/project', home),
+                             '~' + delimiter + 'text')
+        for command, expected in (('cat README.md', 'reading'), ('rg needle', 'searching'),
+                                  ('pytest -q', 'testing'), ('cargo test', 'testing')):
+            for wrapper in ('cd "/project"', 'cd /project&&', 'cd /project;'):
+                with self.subTest(command=command, wrapper=wrapper):
+                    self.assertEqual(phases.phase_of('· step 3 run_command ACTIVE ' + wrapper + command),
+                                     expected)
+
     def test_review_regressions(self):
         for text, expected in [('cat tests/x.py', 'reading'), ('cat /web/config', 'reading'),
                 ('echo /web/config', 'analyzing'), ('· step 1 read_file DONE tests/x.py', 'reading'),

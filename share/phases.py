@@ -127,13 +127,22 @@ def shorten_paths(text, project=None, home=None):
                 replacements[form] = replacement
     # Normalize repeated path slashes, including the path part of file URIs.
     text = re.sub(r'(file:)?/{2,}(?=(?:home|Users)/)', lambda m: 'file:///' if m[1] else '/', text)
+    boundary = r'(?:(?<![\w.~-])|(?<=-[A-Za-z]))'
     for value in sorted(replacements, key=len, reverse=True):
         replacement = replacements[value]
-        text = re.sub(r'(?<![\w.~-])' + re.escape(value) + r'(?=$|[/\s:,)\]=\"\';|<>])',
+        text = re.sub(boundary + re.escape(value) + r'(?=$|[/\s:,)\]=\"\';|<>&#{}])',
                       lambda m: replacement, text)
-    text = re.sub(r'(?<![\w.-])/(?:home|Users)/[^/\s:,)\]=\"\';|<>]+', '~', text)
-    text = re.sub(r'~[^/\s:,)\]=\"\';|<>]+/', '~/', text)
+    text = re.sub(boundary + r'/(?:home|Users)/[^/\s:,)\]=\"\';|<>&#{}]+', '~', text)
+    text = re.sub(r'(?<![\w.-])~[^/\s:,)\]=\"\';|<>&#{}]+(?=$|[/\s:,)\]=\"\';|<>&#{}])', '~', text)
     return re.sub(r'(?<![\w.])\./', '', text)
+
+
+def strip_cd(text):
+    """Remove a directory wrapper only when a following command exists."""
+    return re.sub(
+        r"^cd\s+(?:\"[^\"]*\"|'[^']*')(?=[^\s/;&|\"'])|"
+        r"^cd\s+(?:\"[^\"]*\"|'[^']*'|[^\s;&|])+\s*(?:&&|;)\s*(?=\S)",
+        '', text)
 
 
 def readable_action(action, project=None, home=None):
@@ -143,7 +152,7 @@ def readable_action(action, project=None, home=None):
         tool, text = step.groups()
         if tool != 'run_command': text = tool + ' ' + text
     text = re.sub(r"^/bin/bash -lc ([\"'])(.*)\1 in /.*$", r"\2", text)
-    text = re.sub(r"^cd\s+(?:\"[^\"]*\"|'[^']*')\s*(?:(?:&&|;)\s*)?(?=\S)|^cd\s+[^\s]+\s*(?:&&|;)\s*", '', text)
+    text = shorten_paths(strip_cd(text), project, home)
     try: words = shlex.split(text)
     except ValueError: words = text.split()
     tool = words[0] if words else ''
@@ -184,6 +193,7 @@ def phase_of(line):
         if tool in ('web', 'search_web', 'grep_search', 'find_by_name'): return 'searching'
         if tool != 'run_command': return 'analyzing'
     line = re.sub(r"^/bin/bash -lc [\"']?", '', line)
+    line = strip_cd(line)
     if re.match(r'(?:cat|sed|head|tail|ls|read_file|view_file|list_dir)\b', line): return 'reading'
     if re.search(r'(?:^|[;&|]\s*)(?:pytest\b|cargo test\b|npm (?:run )?test\b|(?:\./)?tests/[^\s]+\.(?:sh|py))', line): return 'testing'
     if re.match(r'(?:apply_patch|replace_file|write_to_file|write_file|edit_file|notebook_edit)\b', line): return 'editing'
