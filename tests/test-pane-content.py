@@ -97,9 +97,17 @@ class PaneContent(unittest.TestCase):
             self.assertEqual(phases.shorten_paths(str(target) + '/a', '/project', str(target)), '~/a')
 
     def test_cd_and_marks(self):
-        for prefix in ('cd /project && ', 'cd "/project space" && '):
+        for prefix in ('cd /project && ', 'cd "/project space" && ',
+                       'cd "/project space"', "cd '/project space'", 'cd "/project"; '):
             self.assertEqual(phases.readable_action(prefix + 'cat /project/a', '/project'), 'read  a')
             self.assertEqual(phases.readable_action(prefix + 'rg needle', '/project'), 'search  "needle" in repo')
+            self.assertEqual(phases.readable_action('· step 3 run_command ACTIVE ' + prefix + 'cat /project/a', '/project'), 'read  a')
+            self.assertEqual(phases.readable_action('· step 4 run_command DONE ' + prefix + 'rg needle', '/project'), 'search  "needle" in repo')
+        self.assertEqual(phases.readable_action('cd "/project"echo hi', '/project'), 'run  echo hi')
+        command = 'for t in tests/a.sh; do bash "$t"; done'
+        self.assertEqual(phases.readable_action('cd "/project"' + command, '/project'),
+                         'run  for t in tests/a.sh; do bash $t; done')
+        self.assertEqual(phases.readable_action('cd "/project"', '/project'), 'run  cd .')
         self.assertEqual(phases.clip_cells('a\ufe0fbcd', 4), 'a\ufe0fbcd')
 
     def test_concurrent_timing_and_clean_plan(self):

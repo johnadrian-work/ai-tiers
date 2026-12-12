@@ -43,6 +43,10 @@ if [ -n "$T_GROUND" ]; then
   printf -v ground "\033[48;2;%d;%d;%dm" "$((16#${h:0:2}))" "$((16#${h:2:2}))" "$((16#${h:4:2}))"
   NC+=$ground
 fi
+if [ -n "${NO_COLOR:-}" ]; then
+  TXT=''; MUTED=''; HINT=''; RUN=''; OK=''; BAD=''; ATT=''; NC=''
+  ansi() { :; }
+fi
 PAD="  "
 
 pane_terminal=0; [ ! -t 1 ] || pane_terminal=1
@@ -101,7 +105,14 @@ if [ "${1:-}" = "--plan" ]; then
     printf '\033[H'
     if [ "${#frame[@]}" -lt 2 ]; then frame=(PLAN 'PLAN · unavailable'); fi
     local separator=""
-    for line in "${frame[@]:1}"; do printf '%s%s%s%s%s\033[K' "$separator" "$PAD" "$MUTED" "$line" "$NC"; separator=$'\n'; done
+    for line in "${frame[@]:1}"; do
+      if [[ "$line" =~ ^(━*)(─*)$ ]]; then
+        printf '%s%s%s%s%s%s%s\033[K' "$separator" "$PAD" "$RUN" "${BASH_REMATCH[1]}" "$HINT" "${BASH_REMATCH[2]}" "$NC"
+      else
+        printf '%s%s%s%s%s\033[K' "$separator" "$PAD" "$MUTED" "$line" "$NC"
+      fi
+      separator=$'\n'
+    done
     printf '\033[J'
   }
   trap 'printf "\033[?25h"' EXIT
@@ -344,7 +355,7 @@ ACC=$(ansi "$color")
 
 render_md() {  # <file> <width>: word-wrapped markdown, links shown as their text, colour via batcat
   cat "$1" 2>/dev/null | clean | sed -E 's/\[([^]]+)\]\([^)]+\)/\1/g; s/\*\*//g' | fold -s -w "$2" |
-    if command -v batcat >/dev/null; then
+    if command -v batcat >/dev/null && [ -z "${NO_COLOR:-}" ]; then
       batcat -l md --style=plain --color=always --paging=never --wrap=never
     else cat; fi
 }
@@ -447,7 +458,13 @@ draw_detail() {  # the followed agent: border label + colour, 1-2 lines of the t
         done) printf '%s✓ answered%s\n' "$OK" "$NC" ;;
       esac
       keep=$(( keep - ${#phase_lines[@]} )); [ "$keep" -ge 1 ] || keep=1
-      for phase_line in "${phase_lines[@]}"; do printf '%s\n' "$phase_line"; done
+      for phase_line in "${phase_lines[@]}"; do
+        if [[ "$phase_line" =~ ^([0-9:-]{8})[[:space:]]{2}([a-z]+)(.*)$ ]]; then
+          printf '%s%s  %s%s%s%s%s\n' "$MUTED" "${BASH_REMATCH[1]}" "$RUN" "${BASH_REMATCH[2]}" "$TXT" "${BASH_REMATCH[3]}" "$NC"
+        else
+          printf '%s\n' "$phase_line"
+        fi
+      done
       case "$st" in
         running) : ;;
         stalled) : ;;

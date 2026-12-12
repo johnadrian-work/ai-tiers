@@ -181,8 +181,8 @@ Free mode passes the user's inherited environment (with internal `AI_*` variable
 `ai-team` validates the project directory before probing workers or prompting for input.
 Missing paths and regular files fail immediately with a non-zero exit status.
 
-The PLAN header shows `done/total`, the current step elapsed time, and the number of pending (`[ ]`) steps. Its progress bar uses completed steps only; empty plans show `0/0`. Timing starts when PLAN first observes `[~]`, not when the file was written.
+The PLAN header shows `done/total`, the current step elapsed time, and the number of pending (`[ ]`) steps. Its progress bar uses the working colour for completed steps and the hint colour for remaining steps; empty plans show `0/0`. Timing starts when PLAN first observes `[~]`, not when the file was written.
 
-DETAIL shows up to eight recent NOW actions, newest last, within the available height. Empty thinking events are omitted. Leading `cd <dir> &&` wrappers are removed before action classification. Task prompts use the same path shortening.
+DETAIL shows up to eight recent NOW actions, newest last, within the available height. Empty thinking events are omitted. Leading `cd <dir> &&` wrappers are removed before action classification, including quoted directories glued directly to the command. Task prompts use the same path shortening.
 
-DETAIL NOW rows use `HH:MM:SS  verb  object` with read, search, edit, run, think, or write actions. Paths inside `AI_PROJECT` are relative; home paths use `~`. Long rows are truncated by terminal cells. The worker `.log` files retain complete output; raw-log access is unchanged. If no timing ledger exists, log-derived actions use the log modification time.
+DETAIL NOW rows use `HH:MM:SS  verb  object` with muted timestamps, working-colour verbs, and ink-colour objects. `NO_COLOR` disables these colours and PLAN bar colours. Actions include read, search, edit, run, think, and write. Paths inside `AI_PROJECT` are relative; home paths use `~`. Long rows are truncated by terminal cells. The worker `.log` files retain complete output; raw-log access is unchanged. If no timing ledger exists, log-derived actions use the log modification time.

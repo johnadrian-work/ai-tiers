@@ -141,9 +141,9 @@ def readable_action(action, project=None, home=None):
     step = re.match(r'· step \d+ (\S+) \S+\s*(.*)', text)
     if step:
         tool, text = step.groups()
-        text = tool + ' ' + text
+        if tool != 'run_command': text = tool + ' ' + text
     text = re.sub(r"^/bin/bash -lc ([\"'])(.*)\1 in /.*$", r"\2", text)
-    text = re.sub(r"^cd\s+(?:\"[^\"]*\"|'[^']*'|[^\s]+)\s*&&\s*", '', text)
+    text = re.sub(r"^cd\s+(?:\"[^\"]*\"|'[^']*')\s*(?:(?:&&|;)\s*)?(?=\S)|^cd\s+[^\s]+\s*(?:&&|;)\s*", '', text)
     try: words = shlex.split(text)
     except ValueError: words = text.split()
     tool = words[0] if words else ''
