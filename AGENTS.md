@@ -42,6 +42,7 @@ python3 -m py_compile \
   share/team-render.py bin/ai-stats bin/ai-agy-stream \
   share/ai-background.py share/codex-permissions.py tests/test-codex-sandbox.py
 python3 -I tests/test-codex-sandbox.py --unit-only
+python3 -I tests/test-pane-content.py
 python3 -I tests/test-config.py
 python3 -I tests/test-setup.py
 

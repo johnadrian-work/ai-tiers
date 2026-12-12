@@ -43,6 +43,10 @@ if [ -n "$T_GROUND" ]; then
   printf -v ground "\033[48;2;%d;%d;%dm" "$((16#${h:0:2}))" "$((16#${h:2:2}))" "$((16#${h:4:2}))"
   NC+=$ground
 fi
+if [ -n "${NO_COLOR:-}" ]; then
+  TXT=''; MUTED=''; HINT=''; RUN=''; OK=''; BAD=''; ATT=''; NC=''
+  ansi() { :; }
+fi
 PAD="  "
 
 pane_terminal=0; [ ! -t 1 ] || pane_terminal=1
@@ -87,93 +91,27 @@ plan_rows() {
          print c "\t" t }'
 }
 
-clip_cells() {
-  python3 -I -c 'import sys,unicodedata as u
-s=sys.argv[1]; n=max(1,int(sys.argv[2]))
-def w(c): return 0 if u.category(c) in ("Mn","Me","Cf","Cc") else 2 if u.east_asian_width(c) in ("W","F") else 1
-if sum(map(w,s))<=n: print(s,end="")
-else:
- out=""; used=0
- for c in s:
-  if used+w(c)>n-1: break
-  out+=c; used+=w(c)
- print(out+"…",end="")' "$1" "$2"
-}
-
 if [ "${1:-}" = "--plan" ]; then
   run="${2:-}"; [ -d "$run" ] || { echo "usage: ai-pane --plan <run_dir>" >&2; exit 2; }
   f="$run/plan.md"
   draw_plan() {
-    local cols rows w n d=0 cur=-1 todo=-1 i c t lbl="PLAN"
-    cols=$(num "$(size cols)" 80); rows=$(num "$(size lines)" 10); w=$(( cols - 6 )); [ "$w" -lt 3 ] && w=3; [ "$rows" -lt 1 ] && rows=1
-    local steps=(); mapfile -t steps < <(plan_rows "$f")
-    n=${#steps[@]}
-    for i in "${!steps[@]}"; do
-      c=${steps[$i]%%$'\t'*}
-      # the step to keep in sight: the first one in progress; without any, the first one not done
-      case "$c" in
-        x)   d=$((d+1)) ;;
-        '~') [ "$cur" -lt 0 ] && cur=$i ;;
-        *)   [ "$todo" -lt 0 ] && todo=$i ;;
-      esac
-    done
-    [ "$cur" -lt 0 ] && cur=$todo
-    # progress on the border, next to the label: every row of the pane is left for steps
-    [ "$n" -gt 0 ] && lbl="PLAN · $d/$n"
-    # only when this IS the plan pane (stdout on its terminal): run from another pane with the output captured —
-    # claude checking the panel from its Bash tool — it renamed that pane to "PLAN · d/n" (0.26.0, seen live)
+    local cols rows w line lbl
+    local frame=()
+    cols=$(num "$(size cols)" 80); rows=$(num "$(size lines)" 10)
+    w=$((cols-6)); [ "$w" -ge 3 ] || w=3
+    mapfile -t frame < <(python3 -I "$BIN/../share/phases.py" plan-frame "$run" "$w" "$rows" "${AI_LAYOUT:-classic}")
+    lbl=${frame[0]:-PLAN}
     [ -t 1 ] && [ -n "${TMUX:-}" ] && [ -n "${TMUX_PANE:-}" ] && tmux set -p -t "$TMUX_PANE" @label "$lbl" 2>/dev/null
     printf '\033[H'
-    local output=()
-    if [ "$n" -eq 0 ]; then
-      if [ -s "$f" ]; then output+=("plan.md has no checklist lines")
-      else output+=("no steps yet · claude writes the plan here"); fi
-    elif [ "$d" -eq "$n" ]; then
-      output+=("All $n $([ "$n" -eq 1 ] && echo step || echo steps) done · last: ${steps[n-1]#*$'\t'}")
-    else
-      [ "$d" -eq 0 ] || output+=("✓ $d $([ "$d" -eq 1 ] && echo step || echo steps) done")
-      for i in "${!steps[@]}"; do
-        c=${steps[$i]%%$'\t'*}; t=${steps[$i]#*$'\t'}
-        if [ "$c" = '~' ]; then
-          local wrapped=()
-          mapfile -t wrapped < <(printf '● %s\n' "$t" | fold -s -w "$w")
-          output+=("${wrapped[@]}")
-        fi
-      done
-      if [ "$todo" -ge 0 ]; then
-        local remaining=0
-        for i in "${!steps[@]}"; do
-          [ "${steps[$i]%%$'\t'*}" != ' ' ] || remaining=$((remaining+1))
-        done
-        t="next: ${steps[$todo]#*$'\t'}"
-        [ "$remaining" -le 1 ] || t+=" (+$((remaining-1)) after)"
-        output+=("$t")
+    if [ "${#frame[@]}" -lt 2 ]; then frame=(PLAN 'PLAN · unavailable'); fi
+    local separator=""
+    for line in "${frame[@]:1}"; do
+      if [[ "$line" =~ ^(━*)(─*)$ ]]; then
+        printf '%s%s%s%s%s%s%s\033[K' "$separator" "$PAD" "$RUN" "${BASH_REMATCH[1]}" "$HINT" "${BASH_REMATCH[2]}" "$NC"
+      else
+        printf '%s%s%s%s%s\033[K' "$separator" "$PAD" "$MUTED" "$line" "$NC"
       fi
-    fi
-    if [ "${AI_LAYOUT:-classic}" != classic ] && [ "$cur" -ge 0 ]; then
-      output=()
-      local start=$((cur-2)) capacity=$((cur-rows+1)) limit=$((w-8))
-      [ "$start" -ge "$capacity" ] || start=$capacity
-      [ "$start" -ge 0 ] || start=0
-      [ "$limit" -ge 1 ] || limit=1
-      for ((i=start; i<=cur; i++)); do
-        t=${steps[$i]#*$'\t'}
-        if [ "$i" -eq "$cur" ]; then
-          t=$(clip_cells "$t" "$limit")
-          output+=("● $t ← now")
-        else
-          case "${steps[$i]%%$'\t'*}" in x) output+=("✓ $t");; *) output+=("○ $t");; esac
-        fi
-      done
-      for ((i=cur+1; i<n && ${#output[@]}<rows; i++)); do
-        output+=("○ ${steps[$i]#*$'\t'}")
-      done
-    fi
-    for ((i=0; i<${#output[@]} && i<rows; i++)); do
-      [ "$i" -eq 0 ] || printf '\n'
-      t=$(clip_cells "${output[$i]}" "$w")
-      if [[ "$t" == *'← now' ]]; then printf '\033[1m'; fi
-      printf '%s%s%s%s\033[K' "$PAD" "$MUTED" "$t" "$NC"
+      separator=$'\n'
     done
     printf '\033[J'
   }
@@ -184,6 +122,7 @@ if [ "${1:-}" = "--plan" ]; then
   while :; do
     # %y, not %Y: `[ ]` → `[x]` keeps the size, and a rewrite within the same second was never drawn
     new="$(stat -c '%s %y' "$f" 2>/dev/null) $(size cols)x$(size lines)"
+    plan_rows "$f" | grep '^~' >/dev/null && new+=" $(date +%s)"
     if [ "$new" != "$sig" ]; then sig="$new"; draw_plan; fi
     sleep 1 & wait $!
   done
@@ -416,7 +355,7 @@ ACC=$(ansi "$color")
 
 render_md() {  # <file> <width>: word-wrapped markdown, links shown as their text, colour via batcat
   cat "$1" 2>/dev/null | clean | sed -E 's/\[([^]]+)\]\([^)]+\)/\1/g; s/\*\*//g' | fold -s -w "$2" |
-    if command -v batcat >/dev/null; then
+    if command -v batcat >/dev/null && [ -z "${NO_COLOR:-}" ]; then
       batcat -l md --style=plain --color=always --paging=never --wrap=never
     else cat; fi
 }
@@ -507,7 +446,7 @@ draw_detail() {  # the followed agent: border label + colour, 1-2 lines of the t
     if [ "$st" = idle ]; then
       printf '%s○ idle · claude assigns tasks with ai-task; activity appears here.%s\n' "$MUTED" "$NC"
     else
-      [ "$st" != queued ] && [ -s "$run/$a.prompt" ] && tr '\n' ' ' < "$run/$a.prompt" | clean | fold -s -w "$w" \
+      [ "$st" != queued ] && [ -s "$run/$a.prompt" ] && python3 -I "$BIN/../share/phases.py" prompt "$run/$a.prompt" | fold -s -w "$w" \
         | awk -v k="$pl" 'NR <= k { l[NR] = $0 } END { if (NR > k) l[k] = l[k] "…"; for (i = 1; i <= k && i <= NR; i++) print l[i] }' \
         | sed "s/^/$MUTED/; s/\$/$NC/"
       [ "$pl" = 2 ] && echo
@@ -519,10 +458,16 @@ draw_detail() {  # the followed agent: border label + colour, 1-2 lines of the t
         done) printf '%s✓ answered%s\n' "$OK" "$NC" ;;
       esac
       keep=$(( keep - ${#phase_lines[@]} )); [ "$keep" -ge 1 ] || keep=1
-      for phase_line in "${phase_lines[@]}"; do cut_to "$phase_line" "$w"; printf '\n'; done
+      for phase_line in "${phase_lines[@]}"; do
+        if [[ "$phase_line" =~ ^([0-9:-]{8})[[:space:]]{2}([a-z]+)(.*)$ ]]; then
+          printf '%s%s  %s%s%s%s%s\n' "$MUTED" "${BASH_REMATCH[1]}" "$RUN" "${BASH_REMATCH[2]}" "$TXT" "${BASH_REMATCH[3]}" "$NC"
+        else
+          printf '%s\n' "$phase_line"
+        fi
+      done
       case "$st" in
-        running) activity "$run/$a.log" "${OFF[$a]}" "$w" | tail -n "$(( keep - 1 ))" ;;
-        stalled) activity "$run/$a.log" "${OFF[$a]}" "$w" | tail -n $(( keep - 1 )) ;;
+        running) : ;;
+        stalled) : ;;
         done)    render_md "$run/$a.last.md" "$w" ;;
         failed)  tail -c +"$(( OFF[$a] + 1 ))" "$run/$a.log" 2>/dev/null | header_off | clean \
                    | grep -v -e 'verdict task #' -e '^. TASK #' -e '^$' | tail -n $(( keep - 1 )) | cut -c1-"$w" \

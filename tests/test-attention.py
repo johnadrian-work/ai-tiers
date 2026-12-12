@@ -25,6 +25,7 @@ with tempfile.TemporaryDirectory() as tmp:
     root = pathlib.Path(tmp); run = root / 'run'; run.mkdir(); mock = root / 'bin'; mock.mkdir()
     (mock / 'tmux').write_text('#!/bin/sh\ncase "$1" in show) echo "${TEST_FOCUS:-}";; display-message) echo "1 1 0 1";; esac\nexit 0\n'); (mock / 'tmux').chmod(0o755)
     env = dict(os.environ, PATH=f'{mock}:'+os.environ['PATH'], TERM='xterm', COLUMNS='140', LINES='12', AI_LAYOUT='classic', LC_ALL='C.UTF-8')
+    env.pop('NO_COLOR', None)  # Palette assertions explicitly enable colour.
     def render(mode, rows=12, cols=140):
         p = subprocess.Popen([repo/'bin/ai-pane', mode, run], env=dict(env, LINES=str(rows), COLUMNS=str(cols)), stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
         out = b''; deadline = time.monotonic()+5
@@ -94,6 +95,28 @@ with tempfile.TemporaryDirectory() as tmp:
             if mode == '--roster':
                 assert ansi_color(palette[1]) in render.raw and ansi_color(palette[2]) in render.raw, skin
     env.pop('AI_THEME')
+    # Verify the exact theme boundaries in PLAN and NOW, plus their plain mode.
+    import json
+    palette = subprocess.check_output(['bash', '-c',
+        '. "$1/share/theme.sh"; printf "%s\n" "$T_RUN" "$T_HINT" "$T_MUTED" "$T_INK"',
+        'bash', str(repo)], env=env, text=True).splitlines()
+    run_color, hint, muted, ink = [ansi_color(c) for c in palette]
+    (run/'plan.md').write_text('- [x] Done\n- [~] Active\n- [ ] Next\n')
+    render('--plan')
+    bar = next(row for row in render.raw.splitlines() if '━'.encode() in row)
+    assert run_color + '━'.encode() in bar and hint + '─'.encode() in bar, bar
+    (run/'agy.phases').write_text(json.dumps(dict(task='2', time=100,
+        phase='reading', action='cd "/project"cat README.md')) + '\n')
+    render('--detail')
+    assert re.search(re.escape(muted) + rb'\d{2}:\d{2}:\d{2}  ' +
+                     re.escape(run_color + b'read' + ink + b'  README.md'), render.raw), render.raw
+    env['NO_COLOR'] = '1'
+    for mode in ('--plan', '--detail'):
+        render(mode)
+        assert not re.search(rb'\x1b\[[0-9;]*m', render.raw), (mode, render.raw)
+    env.pop('NO_COLOR')
+    (run/'plan.md').unlink()
+    (run/'agy.phases').unlink()
     out = render('--roster')
     lines = [l for l in out.splitlines() if re.match('[○✓].*(codex|agy)', l)]
     assert len(lines)==2, out

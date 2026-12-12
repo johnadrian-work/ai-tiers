@@ -1,6 +1,6 @@
 # Team Mode (`ai team`) — Workflow, Layout, Isolation, and Operations
 
-> Version: 0.44.2 · Source of truth: `bin/` and `share/`. If this guide and the code disagree, the code wins.
+> Version: 0.46.0 · Source of truth: `bin/` and `share/`. If this guide and the code disagree, the code wins.
 
 ## 1. Overview
 
@@ -149,6 +149,7 @@ Free mode passes the user's inherited environment (with internal `AI_*` variable
 | `orchestrator.md` / `.sh` | `ai-team` | System prompt and launcher script for Claude |
 | `hooks.json` | `ai-team` | Claude Code hook wiring for `ai-claude-state` |
 | `claude.status` / `.phase` / `.pane` | `ai-team`, `ai-claude-state` | Orchestrator status, observable phase, and tmux pane ID |
+| `.plan-timing.json` | PLAN pane | First observed start epoch per active checklist line; redraws and pane restarts retain elapsed time. Completed or replaced lines are removed. |
 | `plan.md` | Orchestrator (`claude`) | Checklist rendered by `PLAN` (`- [ ]`, `- [~]`, `- [x]`) |
 | `conclusion.md` | Orchestrator (`claude`) | Final synthesis; up to 20 KB passed to optional memory connector on exit |
 | `<agent>.log` | `ai-team`, `ai-task`, `ai-verdict` | Full task and verdict log (never used for counts) |
@@ -172,10 +173,16 @@ Free mode passes the user's inherited environment (with internal `AI_*` variable
 - **Pre-existing `tmux` server environment:** `tmux new-session` inherits the running `tmux` server's environment for new panes unless explicitly propagated (`ai-team` explicitly propagates `AI_THEME`, `AI_LAYOUT`, and configured `orchestrator.sh` variables).
 - **Multi-line paste in brief prompt:** `read -r -e` captures only the first line on multi-line paste; place long briefs in `todos.md` or pass a single line.
 - **Unseen / verdict atomicity:** `verdicts.jsonl` and `<agent>.log` are appended sequentially under `verdict.lock` (not a cross-file transaction). In `ai-wait`, a crash between writing `result` to stdout and touching `reported` can repeat delivery once.
-- **Testing:** run `tests/test-team.sh`, `tests/test-layout.sh`, `tests/test-presets.sh`, `python3 -I tests/test-config.py`, `python3 -I tests/test-setup.py`, and `python3 -I tests/test-codex-sandbox.py --unit-only`. All suites use local stubs (no network, no API cost).
+- **Testing:** run `tests/test-team.sh`, `tests/test-layout.sh`, `tests/test-presets.sh`, `python3 -I tests/test-pane-content.py`, `python3 -I tests/test-config.py`, `python3 -I tests/test-setup.py`, and `python3 -I tests/test-codex-sandbox.py --unit-only`. All suites use local stubs (no network, no API cost).
 
 ### Help and invalid paths
 
 `ai team --help` and `ai team -h` print usage and exit successfully without loading user configuration or starting a session.
 `ai-team` validates the project directory before probing workers or prompting for input.
 Missing paths and regular files fail immediately with a non-zero exit status.
+
+The PLAN header shows `done/total`, the current step elapsed time, and the number of pending (`[ ]`) steps. Its progress bar uses the working colour for completed steps and the hint colour for remaining steps; empty plans show `0/0`. Timing starts when PLAN first observes `[~]`, not when the file was written.
+
+DETAIL shows up to eight recent NOW actions, newest last, within the available height. Empty thinking events are omitted. PHASE and NOW share directory-wrapper stripping before command classification. Leading `cd <dir> &&` and `cd <dir>;` wrappers preserve the following command, including unspaced separators and quoted directories glued directly to the command. Fallbacks with `||` and dangling separators remain visible. Task prompts use the same path shortening.
+
+DETAIL NOW rows use `HH:MM:SS  verb  object` with muted timestamps, working-colour verbs, and ink-colour objects. `NO_COLOR` disables these colours and PLAN bar colours. Actions include read, search, edit, run, think, and write. Paths inside `AI_PROJECT` are relative; home paths use `~`, including bare `~user` and paths attached to short flags. Shell delimiters remain visible. Long rows are truncated by terminal cells. The worker `.log` files retain complete output; raw-log access is unchanged. If no timing ledger exists, log-derived actions use the log modification time.
