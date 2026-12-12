@@ -6,6 +6,7 @@ import math
 import os
 import re
 import signal
+import shlex
 import sys
 import time
 import unicodedata
@@ -18,6 +19,103 @@ def clean(text):
     text = str(text)
     text = re.sub(r'\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|$)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b.', '', text)
     return ''.join(c for c in text if unicodedata.category(c) not in ('Cc', 'Cf'))
+
+
+def clip_cells(text, width):
+    text = clean(text)
+    width = max(0, int(width))
+    def cells(c):
+        return 0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in ('W', 'F') else 1
+    if sum(map(cells, text)) <= width:
+        return text
+    out, used = '', 0
+    for c in text:
+        if used + cells(c) > width - 1: break
+        out += c
+        used += cells(c)
+    return out + ('…' if width else '')
+
+
+def plan_progress(run, now=None):
+    """Persist first observation of each active checklist line between redraws."""
+    now = time.time() if now is None else now
+    root = Path(run)
+    try: text = (root / 'plan.md').read_text(errors='replace')
+    except OSError: text = ''
+    steps = re.findall(r'^[ \t]*(?:[-*]|[0-9]+\.)[ \t]+\[([ xX~])\][ \t]*(.*)$', text, re.M)
+    state = root / '.plan-timing.json'
+    try:
+        previous = json.loads(state.read_text())
+        if not isinstance(previous, dict): previous = {}
+    except (OSError, ValueError): previous = {}
+    active = {}
+    for i, (mark, label) in enumerate(steps):
+        if mark != '~': continue
+        key = str(i) + ':' + label
+        start = previous.get(key, now)
+        if isinstance(start, bool) or not isinstance(start, (int, float)) or not math.isfinite(start): start = now
+        active[key] = min(start, now)
+    if active != previous:
+        # A single PLAN pane owns this file; replace it atomically for readers.
+        temporary = root / '.plan-timing.json.tmp'
+        try:
+            temporary.write_text(json.dumps(active))
+            temporary.replace(state)
+        except OSError: pass
+    return (sum(mark.lower() == 'x' for mark, _ in steps), len(steps),
+            sum(mark == ' ' for mark, _ in steps),
+            int(max(0, now - next(iter(active.values())))) if active else None)
+
+
+def shorten_paths(text, project=None, home=None):
+    project = str(project or os.environ.get('AI_PROJECT', os.getcwd())).rstrip('/')
+    home = str(home or Path.home()).rstrip('/')
+    def replace(match):
+        path = match[0]
+        if project and (path == project or path.startswith(project + '/')):
+            return path[len(project):].lstrip('/') or '.'
+        if home and (path == home or path.startswith(home + '/')):
+            return '~' + path[len(home):]
+        # Never expose another user's home directory either.
+        return re.sub(r'^/home/[^/]+', '~', path)
+    return re.sub(r'/[^\s\"\'`;|<>]+', replace, text)
+
+
+def readable_action(action, project=None, home=None):
+    text = clean(action).strip()
+    step = re.match(r'· step \d+ (\S+) \S+\s*(.*)', text)
+    if step:
+        tool, text = step.groups()
+        text = tool + ' ' + text
+    text = re.sub(r"^/bin/bash -lc ([\"'])(.*)\1 in /.*$", r"\2", text)
+    try: words = shlex.split(text)
+    except ValueError: words = text.split()
+    tool = words[0] if words else ''
+    args = words[1:]
+    if tool in ('cat', 'head', 'tail', 'sed', 'ls', 'read_file', 'view_file', 'list_dir'):
+        verb = 'read'
+        if tool == 'sed' and '-i' in args: verb = 'edit'
+        if tool == 'sed' and '-n' in args:
+            i = args.index('-n'); args = args[i+2:]
+        args = [a for a in args if not a.startswith('-')]
+    elif tool in ('rg', 'grep', 'find', 'glob', 'web', 'search_web', 'grep_search', 'find_by_name'):
+        verb = 'search'
+    elif tool in ('write_file', 'write_to_file'):
+        verb = 'write'
+    elif tool in ('apply_patch', 'edit_file', 'replace_file', 'notebook_edit'):
+        verb = 'edit'
+    elif tool in ('thinking', 'think', 'agent_response', 'codex'):
+        verb = 'think'
+    else:
+        verb = 'run' if tool else 'think'
+        if tool == 'run_command': pass
+        else: args = words
+    obj = ' '.join(args)
+    if verb == 'search':
+        values = [a for a in args if not a.startswith('-')]
+        if values:
+            obj = '"' + values[0] + '" in ' + (' '.join(values[1:]) or 'repo')
+    return verb + '  ' + shorten_paths(obj, project, home)
 
 
 def phase_of(line):
@@ -160,7 +258,11 @@ def detail(run, agent, state, offset, unseen, width, height):
             with open(Path(run) / (agent + '.log'), 'rb') as f:
                 f.seek(int(offset))
                 stamp = (Path(run) / (agent + '.log')).stat().st_mtime
-                events = [dict(time=stamp, action=a) for _, a in actions(f.read().decode(errors='replace').splitlines())]
+                lines = f.read().decode(errors='replace').split('\n')
+                events = [dict(time=stamp, action=a) for _, a in actions(lines)]
+                if not events:
+                    events = [dict(time=stamp, action='think ' + clean(line))
+                              for line in lines[-3:] if clean(line).strip()]
         except (OSError, ValueError, OverflowError): pass
     if events:
         print('NOW')
@@ -173,8 +275,7 @@ def detail(run, agent, state, offset, unseen, width, height):
         for event in list(unique.values())[-3:]:
             try: stamp = time.strftime('%H:%M:%S', time.localtime(event['time']))
             except (ValueError, OverflowError, OSError): stamp = '--:--:--'
-            print((stamp + '  ' + clean(event.get('action', '')))[:width])
-    if state in ('running', 'stalled', 'failed'): print('tail of ' + agent + '.log')
+            print(clip_cells(stamp + '  ' + readable_action(event.get('action', '')), width))
 
 
 def stats(run, agent, offset):
@@ -198,7 +299,14 @@ def stats(run, agent, offset):
 
 if __name__ == '__main__':
     mode, *args = sys.argv[1:]
-    if mode == 'classify': print(phase_of(' '.join(args)))
+    if mode == 'plan':
+        done, total, pending, elapsed = plan_progress(args[0])
+        timer = '—' if elapsed is None else f'{elapsed//60}m{elapsed%60:02d}s'
+        print(f'PLAN · {done}/{total}  current step {timer} · ~{pending} left')
+        width = max(1, int(args[1]))
+        filled = width * done // total if total else 0
+        print(filled)
+    elif mode == 'classify': print(phase_of(' '.join(args)))
     elif mode == 'watch': watch(*args)
     elif mode == 'current': print(current(*args))
     elif mode == 'batch':

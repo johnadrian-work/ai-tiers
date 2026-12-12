@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.46.0 — 2026-12-12
+
+- Show PLAN completion counts, pending steps, a progress bar, and a persisted current-step timer.
+- Format DETAIL NOW events as timestamped readable actions with shortened paths and cell-aware truncation.
+- Retain complete worker output in the raw log files.
+- Rollback: revert the 0.46.0 patch and remove `.plan-timing.json` from affected run directories if desired. Existing run files require no migration.
+
 ## 0.45.1 — 2026-12-12
 
 - Explain system package installation in root containers without sudo and expected doctor failure when AI tools are missing.

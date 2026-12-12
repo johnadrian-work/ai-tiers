@@ -124,6 +124,11 @@ if [ "${1:-}" = "--plan" ]; then
     # claude checking the panel from its Bash tool — it renamed that pane to "PLAN · d/n" (0.26.0, seen live)
     [ -t 1 ] && [ -n "${TMUX:-}" ] && [ -n "${TMUX_PANE:-}" ] && tmux set -p -t "$TMUX_PANE" @label "$lbl" 2>/dev/null
     printf '\033[H'
+    local summary=() filled bar rest
+    mapfile -t summary < <(python3 -I "$BIN/../share/phases.py" plan "$run" "$w")
+    filled=${summary[1]:-0}
+    printf -v bar '%*s' "$filled" ''; bar=${bar// /━}
+    printf -v rest '%*s' "$((w-filled))" ''; rest=${rest// /━}
     local output=()
     if [ "$n" -eq 0 ]; then
       if [ -s "$f" ]; then output+=("plan.md has no checklist lines")
@@ -152,7 +157,7 @@ if [ "${1:-}" = "--plan" ]; then
     fi
     if [ "${AI_LAYOUT:-classic}" != classic ] && [ "$cur" -ge 0 ]; then
       output=()
-      local start=$((cur-2)) capacity=$((cur-rows+1)) limit=$((w-8))
+      local start=$((cur-2)) capacity=$((cur-rows+3)) limit=$((w-8))
       [ "$start" -ge "$capacity" ] || start=$capacity
       [ "$start" -ge 0 ] || start=0
       [ "$limit" -ge 1 ] || limit=1
@@ -169,8 +174,21 @@ if [ "${1:-}" = "--plan" ]; then
         output+=("○ ${steps[$i]#*$'\t'}")
       done
     fi
+    # Tiny layouts keep the active step in the summary; larger panes show the checklist.
+    if [ "$rows" -le 2 ] && [ "$cur" -ge 0 ]; then
+      limit=$((w-${#summary[0]}-12)); [ "$limit" -ge 1 ] || limit=1
+      summary[0]+=" · $(clip_cells "${steps[$cur]#*$'\t'}" "$limit") ← now"
+    fi
+    if [ "$rows" -eq 4 ] && [ "${output[0]:-}" = "✓ $d $([ "$d" -eq 1 ] && echo step || echo steps) done" ]; then
+      output=("${output[@]:1}")
+    fi
+    printf '%s%s%s%s\033[K' "$PAD" "$MUTED" "$(clip_cells "${summary[0]}" "$w")" "$NC"
+    if [ "$rows" -gt 1 ]; then
+      printf '\n%s%s%s%s%s%s\033[K' "$PAD" "$RUN" "$bar" "$HINT" "$rest" "$NC"
+    fi
+    rows=$((rows-2))
     for ((i=0; i<${#output[@]} && i<rows; i++)); do
-      [ "$i" -eq 0 ] || printf '\n'
+      printf '\n'
       t=$(clip_cells "${output[$i]}" "$w")
       if [[ "$t" == *'← now' ]]; then printf '\033[1m'; fi
       printf '%s%s%s%s\033[K' "$PAD" "$MUTED" "$t" "$NC"
@@ -183,7 +201,7 @@ if [ "${1:-}" = "--plan" ]; then
   trap 'sig=""' WINCH
   while :; do
     # %y, not %Y: `[ ]` → `[x]` keeps the size, and a rewrite within the same second was never drawn
-    new="$(stat -c '%s %y' "$f" 2>/dev/null) $(size cols)x$(size lines)"
+    new="$(stat -c '%s %y' "$f" 2>/dev/null) $(size cols)x$(size lines) $(date +%s)"
     if [ "$new" != "$sig" ]; then sig="$new"; draw_plan; fi
     sleep 1 & wait $!
   done
@@ -521,8 +539,8 @@ draw_detail() {  # the followed agent: border label + colour, 1-2 lines of the t
       keep=$(( keep - ${#phase_lines[@]} )); [ "$keep" -ge 1 ] || keep=1
       for phase_line in "${phase_lines[@]}"; do cut_to "$phase_line" "$w"; printf '\n'; done
       case "$st" in
-        running) activity "$run/$a.log" "${OFF[$a]}" "$w" | tail -n "$(( keep - 1 ))" ;;
-        stalled) activity "$run/$a.log" "${OFF[$a]}" "$w" | tail -n $(( keep - 1 )) ;;
+        running) : ;;
+        stalled) : ;;
         done)    render_md "$run/$a.last.md" "$w" ;;
         failed)  tail -c +"$(( OFF[$a] + 1 ))" "$run/$a.log" 2>/dev/null | header_off | clean \
                    | grep -v -e 'verdict task #' -e '^. TASK #' -e '^$' | tail -n $(( keep - 1 )) | cut -c1-"$w" \

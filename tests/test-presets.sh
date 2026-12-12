@@ -184,9 +184,9 @@ CHECK
     fi
     if [ "$preset" != classic ]; then
       printf -- '- [~] 界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界\n- [ ] NEXTSTEP\n' > "$run/plan.md"
-      await contains "$pp" NEXTSTEP || :
+      if [ "$(height PLAN)" -le 2 ]; then await contains "$pp" '~1 left' || :; else await contains "$pp" NEXTSTEP || :; fi
       eventually <<'CHECK'
-      check "$preset $dim plan fills next row without CJK wrap" "$(contains "$pp" NEXTSTEP && contains "$pp" '← now' && echo yes)" yes
+      check "$preset $dim plan shows pending progress without CJK wrap" "$( { contains "$pp" NEXTSTEP || contains "$pp" '~1 left'; } && contains "$pp" '← now' && echo yes)" yes
 CHECK
     fi
     eventually <<'CHECK'

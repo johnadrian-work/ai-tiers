@@ -286,7 +286,7 @@ ph=$(tm display -p -t "$pp" '#{pane_height}')
 check "PLAN uses four compact rows in tall windows" "$ph" 4
 printf -- '- [x] read the code\n- [~] delegate review to codex\n- [ ] write the conclusion\na line that is not a step\n' > "$run/plan.md"
 eventually <<'CHECK'
-check "PLAN displays completed, current and pending steps" "$(tm capture-pane -p -t "$pp" | grep -c -e '^  ✓ 1 step done$' -e '^  ● delegate review to codex$' -e '^  next: write the conclusion$')" 3
+check "PLAN displays completed, current and pending steps" "$(tm capture-pane -p -t "$pp" | grep -c -e '^  PLAN · 1/3 ' -e '^  ● delegate review to codex$' -e '^  next: write the conclusion$')" 3
 CHECK
 eventually <<'CHECK'
 check "PLAN hides lines that are not steps" "$(tm capture-pane -p -t "$pp" | grep -c 'not a step')" 0
@@ -312,7 +312,7 @@ CHECK
 # 0.25.2: escape sequences / CR in a step never reach the terminal (ESC[2J wiped the pane, CRLF erased the text)
 printf -- '- [x] FIRST\r\n- [~] BEFORE\033[2J\033[HAFTER\r\n' > "$run/plan.md"
 eventually <<'CHECK'
-check "PLAN removes control sequences" "$(tm capture-pane -p -t "$pp" | grep -c -e '^  ✓ 1 step done$' -e '^  ● BEFOREAFTER$')" 2
+check "PLAN removes control sequences" "$(tm capture-pane -p -t "$pp" | grep -c -e '^  PLAN · 1/2 ' -e '^  ● BEFOREAFTER$')" 2
 CHECK
 # 0.25.2: same size, same second (`[ ]` → `[x]`): the signature was size + whole seconds, so it was never redrawn
 printf -- '- [ ] OLD1\n' > "$run/plan.md"; touch -d '@1700000000.1' "$run/plan.md"
@@ -1018,7 +1018,7 @@ CHECK
       echo idle > "$phase_run/codex.status"; mkdir -p "$phase_run/jobs/codex.old"
     fi
     case "$snapshot" in
-      running) pattern='log line 20' ;;
+      running) pattern='run  OLD_ACTION' ;;
       done) pattern='Final answer visible' ;;
       stalled) pattern='! no activity' ;;
       failed) pattern='✗ failed' ;;
@@ -1035,12 +1035,12 @@ CHECK
         check "real $phase_width: status above phases ($snapshot)" "$(( ${state_row:-999} < ${phase_row:-0} ))" 1 ;;
     esac
     case "$snapshot" in
-      running) check "real $phase_width: newest log visible" "$(printf '%s' "$capture" | grep -c 'log line 20')" 1 ;;
+      running) check "real $phase_width: readable action replaces raw log" "$(printf '%s' "$capture" | grep -c 'run  OLD_ACTION'):$(printf '%s' "$capture" | grep -c 'log line 20')" 1:0 ;;
       done) check "real $phase_width: final without tail" "$(printf '%s' "$capture" | grep -c 'Final answer visible'):$(printf '%s' "$capture" | grep -c 'tail of')" 1:0 ;;
       queued) check "real $phase_width: no old actions/prompt/tools" "$(printf '%s' "$capture" | grep -cE 'OLD_ACTION|Visible phases regression|[0-9]+ tool')" 0 ;;
       stalled|failed)
-        tail_row=$(printf '%s' "$capture" | grep -n 'tail of' | head -1 | cut -d: -f1)
-        check "real $phase_width: status above tail ($snapshot)" "$(( ${state_row:-999} < ${tail_row:-0} ))" 1 ;;
+        tail_row=$(printf '%s' "$capture" | grep -n 'NOW' | head -1 | cut -d: -f1)
+        check "real $phase_width: status above actions ($snapshot)" "$(( ${state_row:-999} < ${tail_row:-0} ))" 1 ;;
     esac
     check "real $phase_width: no invented verdicts" "$(printf '%s' "$capture" | grep -c '✓0 ~0 ✗0')" 0
     if [ -n "${PHASE_CAPTURE_DIR:-}" ]; then

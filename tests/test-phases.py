@@ -66,7 +66,7 @@ class Phases(unittest.TestCase):
             (root/'codex.log').write_text('exec\ncat A\nexec\ncat B\nexec\ncat A\n')
             out = io.StringIO()
             with contextlib.redirect_stdout(out): phases.detail(tmp, 'codex', 'running', '0', '0', '80', '20')
-            self.assertEqual(out.getvalue().count('cat A'), 2)
+            self.assertEqual(out.getvalue().count('read  A'), 2)
 
 
     def test_frame_counts_and_queued_reset(self):

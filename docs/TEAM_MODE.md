@@ -149,6 +149,7 @@ Free mode passes the user's inherited environment (with internal `AI_*` variable
 | `orchestrator.md` / `.sh` | `ai-team` | System prompt and launcher script for Claude |
 | `hooks.json` | `ai-team` | Claude Code hook wiring for `ai-claude-state` |
 | `claude.status` / `.phase` / `.pane` | `ai-team`, `ai-claude-state` | Orchestrator status, observable phase, and tmux pane ID |
+| `.plan-timing.json` | PLAN pane | First observed start epoch per active checklist line; redraws and pane restarts retain elapsed time. Completed or replaced lines are removed. |
 | `plan.md` | Orchestrator (`claude`) | Checklist rendered by `PLAN` (`- [ ]`, `- [~]`, `- [x]`) |
 | `conclusion.md` | Orchestrator (`claude`) | Final synthesis; up to 20 KB passed to optional memory connector on exit |
 | `<agent>.log` | `ai-team`, `ai-task`, `ai-verdict` | Full task and verdict log (never used for counts) |
@@ -179,3 +180,7 @@ Free mode passes the user's inherited environment (with internal `AI_*` variable
 `ai team --help` and `ai team -h` print usage and exit successfully without loading user configuration or starting a session.
 `ai-team` validates the project directory before probing workers or prompting for input.
 Missing paths and regular files fail immediately with a non-zero exit status.
+
+The PLAN header shows `done/total`, the current step elapsed time, and the number of pending (`[ ]`) steps. Its progress bar uses completed steps only; empty plans show `0/0`. Timing starts when PLAN first observes `[~]`, not when the file was written.
+
+DETAIL NOW rows use `HH:MM:SS  verb  object` with read, search, edit, run, think, or write actions. Paths inside `AI_PROJECT` are relative; home paths use `~`. Long rows are truncated by terminal cells. The worker `.log` files retain complete output; raw-log access is unchanged. If no timing ledger exists, log-derived actions use the log modification time.
