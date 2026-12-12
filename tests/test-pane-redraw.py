@@ -30,7 +30,7 @@ class PaneRedraw(unittest.TestCase):
         self.assertIsNotNone(sleep, "The sleep executable must be available.")
         gate_condition = {
             "--detail": '[ "$1" = -I ] && [ "$2" = - ]',
-            "--plan": '[ "$1" = -I ] && [ "$2" = -c ]',
+            "--plan": '[ "$1" = -I ] && [[ "$2" == */phases.py ]] && [ "$3" = plan-frame ]',
             "--roster": '[ "$1" = -I ] && [[ "$2" == */team-render.py ]]',
         }[mode]
         marker = b"prefix z zoom" if mode == "--detail" else b"\x1b[J"

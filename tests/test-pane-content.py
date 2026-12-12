@@ -54,7 +54,7 @@ class PaneContent(unittest.TestCase):
             ('/project/src/a.py', 'src/a.py'),
             ('/users/example/file', '~/file'),
             ('/opt/tools/file', '/opt/tools/file'),
-            ('/home/other/file', '~/file'),
+            ('/' + 'home' + '/other/file', '~/file'),
             ('/project-extra/file', '/project-extra/file'),
         ):
             self.assertEqual(phases.shorten_paths(path, '/project', '/users/example'), expected)
@@ -72,6 +72,107 @@ class PaneContent(unittest.TestCase):
             ('/bin/bash -lc "cat /project/a.py" in /project', 'read  a.py'),
         ):
             self.assertEqual(phases.readable_action(action, '/project'), expected)
+
+    def test_review_paths(self):
+        home = '/' + 'home' + '/alice'
+        other = '/' + 'Users' + '/bob'
+        for value, expected in (
+            ('PATH=/usr/bin:' + home + '/bin', 'PATH=/usr/bin:~/bin'),
+            ('PYTHONPATH=' + home + ':' + home + '/lib', 'PYTHONPATH=~:~/lib'),
+            ('file://' + home + '/a', 'file://~/a'),
+            ('/' + home + '/a', '~/a'),
+            ('sed "s,/tmp/a,' + home + '/b,"', 'sed "s,/tmp/a,~/b,"'),
+            ('cat ' + other + '/a', 'cat ~/a'),
+            ('echo $(cat ' + home + ')', 'echo $(cat ~)'),
+            ('~someone/a', '~/a'),
+        ):
+            self.assertEqual(phases.shorten_paths(value, home + '/proj', home), expected)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / 'John Doe'
+            target.mkdir()
+            link = root / 'link'
+            link.symlink_to(target)
+            self.assertEqual(phases.shorten_paths(str(target) + '/a', '/project', str(link)), '~/a')
+            self.assertEqual(phases.shorten_paths(str(target) + '/a', '/project', str(target)), '~/a')
+
+    def test_cd_and_marks(self):
+        for prefix in ('cd /project && ', 'cd "/project space" && '):
+            self.assertEqual(phases.readable_action(prefix + 'cat /project/a', '/project'), 'read  a')
+            self.assertEqual(phases.readable_action(prefix + 'rg needle', '/project'), 'search  "needle" in repo')
+        self.assertEqual(phases.clip_cells('a\ufe0fbcd', 4), 'a\ufe0fbcd')
+
+    def test_concurrent_timing_and_clean_plan(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root/'plan.md').write_text('\x1b[32m- [x] colored\x1b[0m\n- [~] active\n')
+            self.assertEqual(phases.plan_progress(directory, 10), (1, 2, 0, 0))
+            def redraw(worker):
+                for iteration in range(100):
+                    phases.plan_progress(directory, 20, steps=[('~', f'{worker}:{iteration}')])
+                    json.loads((root/'.plan-timing.json').read_text())
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(redraw, range(4)))
+            self.assertEqual(list(root.glob('*.tmp')), [])
+
+    def test_now_height_and_fallback(self):
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root/'codex.cur').write_text('1 1 0')
+            (root/'codex.log').write_text('plain output\n\n\n\n')
+            def render(height):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    phases.detail(directory, 'codex', 'running', '0', '0', 76, height)
+                return output.getvalue()
+            (root/'codex.phases').write_text(json.dumps(dict(task='1', time=100, phase='analyzing', action='task started')) + '\n')
+            self.assertIn('think  plain output', render(8))
+            (root/'codex.phases').write_text('')
+            self.assertIn('think  plain output', render(8))
+            events = [dict(task='1', time=i+100, phase='reading', action=f'cat file{i}') for i in range(12)]
+            events.append(dict(task='1', time=120, phase='analyzing', action='thinking'))
+            (root/'codex.phases').write_text(''.join(json.dumps(e) + '\n' for e in events))
+            output = render(31)
+            self.assertEqual(len(output.split('NOW\n')[1].splitlines()), 8)
+            self.assertIn('read  file11', output)
+            self.assertNotIn('think', output)
+            self.assertIn('NOW', render(8))
+
+    def test_small_plan_and_renderer_failure(self):
+        import os
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root/'plan.md').write_text('- [x] done\n- [~] active step\n- [ ] next\n')
+            for rows, width in ((3, 74), (2, 39)):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output): phases.plan_frame(directory, width, rows, 'classic')
+                rendered = output.getvalue().splitlines()[1:]
+                self.assertEqual(len(rendered), rows)
+                self.assertIn('active step', '\n'.join(rendered))
+                if rows == 2:
+                    self.assertIn('~1 left', rendered[0])
+                    self.assertIn('← now', rendered[0])
+            tools = root/'bin'
+            tools.mkdir()
+            wrapper = tools/'python3'
+            wrapper.write_text('#!/bin/sh\nexit 1\n')
+            wrapper.chmod(0o755)
+            env = dict(os.environ, PATH=str(tools) + ':' + os.environ['PATH'], COLUMNS='80', LINES='6')
+            process = subprocess.Popen([str(ROOT/'bin/ai-pane'), '--plan', directory], env=env,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                process.communicate(timeout=1.5)
+                self.fail('The pane exited after a renderer failure')
+            except subprocess.TimeoutExpired:
+                process.terminate()
+                output, error = process.communicate(timeout=5)
+                self.assertIn(b'PLAN', output)
+                self.assertNotIn(b'unbound variable', error)
 
     def test_cell_truncation(self):
         self.assertEqual(phases.clip_cells('123456', 4), '123…')

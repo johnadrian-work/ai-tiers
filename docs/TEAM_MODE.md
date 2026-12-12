@@ -1,6 +1,6 @@
 # Team Mode (`ai team`) — Workflow, Layout, Isolation, and Operations
 
-> Version: 0.44.2 · Source of truth: `bin/` and `share/`. If this guide and the code disagree, the code wins.
+> Version: 0.46.0 · Source of truth: `bin/` and `share/`. If this guide and the code disagree, the code wins.
 
 ## 1. Overview
 
@@ -173,7 +173,7 @@ Free mode passes the user's inherited environment (with internal `AI_*` variable
 - **Pre-existing `tmux` server environment:** `tmux new-session` inherits the running `tmux` server's environment for new panes unless explicitly propagated (`ai-team` explicitly propagates `AI_THEME`, `AI_LAYOUT`, and configured `orchestrator.sh` variables).
 - **Multi-line paste in brief prompt:** `read -r -e` captures only the first line on multi-line paste; place long briefs in `todos.md` or pass a single line.
 - **Unseen / verdict atomicity:** `verdicts.jsonl` and `<agent>.log` are appended sequentially under `verdict.lock` (not a cross-file transaction). In `ai-wait`, a crash between writing `result` to stdout and touching `reported` can repeat delivery once.
-- **Testing:** run `tests/test-team.sh`, `tests/test-layout.sh`, `tests/test-presets.sh`, `python3 -I tests/test-config.py`, `python3 -I tests/test-setup.py`, and `python3 -I tests/test-codex-sandbox.py --unit-only`. All suites use local stubs (no network, no API cost).
+- **Testing:** run `tests/test-team.sh`, `tests/test-layout.sh`, `tests/test-presets.sh`, `python3 -I tests/test-pane-content.py`, `python3 -I tests/test-config.py`, `python3 -I tests/test-setup.py`, and `python3 -I tests/test-codex-sandbox.py --unit-only`. All suites use local stubs (no network, no API cost).
 
 ### Help and invalid paths
 
@@ -182,5 +182,7 @@ Free mode passes the user's inherited environment (with internal `AI_*` variable
 Missing paths and regular files fail immediately with a non-zero exit status.
 
 The PLAN header shows `done/total`, the current step elapsed time, and the number of pending (`[ ]`) steps. Its progress bar uses completed steps only; empty plans show `0/0`. Timing starts when PLAN first observes `[~]`, not when the file was written.
+
+DETAIL shows up to eight recent NOW actions, newest last, within the available height. Empty thinking events are omitted. Leading `cd <dir> &&` wrappers are removed before action classification. Task prompts use the same path shortening.
 
 DETAIL NOW rows use `HH:MM:SS  verb  object` with read, search, edit, run, think, or write actions. Paths inside `AI_PROJECT` are relative; home paths use `~`. Long rows are truncated by terminal cells. The worker `.log` files retain complete output; raw-log access is unchanged. If no timing ledger exists, log-derived actions use the log modification time.
