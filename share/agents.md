@@ -18,7 +18,8 @@ for an agent on the current project, measured history overrides this profile.
 ## qwen — local Qwen server ($0; endpoint must be reachable)
 - Strengths: inexpensive volume — lists, summaries, repeated mechanical checks.
 - Weaknesses: long reasoning and subtle code; makes the most mistakes of these three.
-- Good roles: inexpensive second opinions, sorting/triage, format checks.
+- Good roles: sorting/triage, format checks, mechanical edits with clear instructions.
+- Not for review or verification: precision 47% (n=58 claims, `ai stats` 2026-12-13).
 
 ## Delegation rules
 - Give every task a concrete goal, named files, and expected output.

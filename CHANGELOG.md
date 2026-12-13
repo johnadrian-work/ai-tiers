@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.46.1 — 2026-12-13
+
+- Remove qwen from review and verification: the orchestrator prompt names codex, agy, or a Claude worker as reviewers, and the qwen profile lists review as unsuitable (precision 47%, n=58 claims).
+- qwen keeps triage, format checks, and mechanical edits.
+- Rollback: revert the 0.46.1 patch. No run files change.
+
 ## 0.46.0 — 2026-12-12
 
 - Show PLAN completion counts, pending steps, a progress bar, and a persisted current-step timer.
