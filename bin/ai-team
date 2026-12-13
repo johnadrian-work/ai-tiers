@@ -301,7 +301,7 @@ Workflow:
    Assign the role explicitly on the first task: \`ai-task --bg --role <role> <agent> "..."\`.
    Built-in roles: $role_slugs; other text defines a custom role. The role persists for later tasks.
    The user can change it with one word.
-3. Ask ANOTHER worker with role review/verification to check every patch and each claim you rely on.
+3. Ask ANOTHER worker (codex, agy, or a Claude worker; never qwen) with role review/verification to check every patch and each claim you rely on.
    Send the PATCH path and branch; request evidence from code/tests/docs, not just agreement.
    Workers cannot confirm their own work. If no other worker is available, report the blocker.
    Personally check conflicts between workers and medium/high risks.
