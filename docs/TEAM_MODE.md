@@ -32,9 +32,11 @@ Select the layout preset with `AI_LAYOUT=plan-top|classic|focus` (default: `plan
 
 - **`plan-top` (default):** full-width `BRIEF` above full-width `PLAN`; `CLAUDE` on the left, `TEAM` and `DETAIL` stacked on the right.
 - **`classic`:** `CLAUDE` on the left; `TEAM`, `DETAIL`, `PLAN`, and `BRIEF` stacked on the right.
-- **`focus`:** collapses `TEAM` to one row (plus `ACT NOW` rows when orchestrator input is needed), giving more room to `CLAUDE` and `DETAIL`.
+- **`focus`:** zooms `CLAUDE` to the full window width. Worker states remain in the status bar; `prefix t` restores the side panes.
 
-At window heights below 35 rows, `BRIEF` shrinks to 1 row and `PLAN` to 2 rows; otherwise `BRIEF` uses up to 3 rows and `PLAN` up to 4. `BRIEF` wraps at word boundaries using Unicode display-cell widths and truncates overflow with `…`. Resizing while a pane is zoomed preserves zoom and defers layout recomputation via `layout.pending` until unzoom.
+Native `prefix z` unzoom also exits focus; the next `prefix t` focuses CLAUDE immediately. Zooming another pane remains intact. A focused orchestrator crash reveals TEAM and DETAIL before the close prompt.
+
+At window heights below 35 rows, `BRIEF` shrinks to 1 row and `PLAN` to 3 rows (down to 1 row when needed to keep every pane visible); otherwise `BRIEF` uses up to 3 rows and `PLAN` up to 4. `BRIEF` wraps at word boundaries using Unicode display-cell widths and truncates overflow with `…`. Resizing while a pane is zoomed preserves zoom and defers layout recomputation via `layout.pending` until unzoom.
 
 ### Live status, phases, and unseen tracking
 
@@ -181,8 +183,12 @@ Free mode passes the user's inherited environment (with internal `AI_*` variable
 `ai-team` validates the project directory before probing workers or prompting for input.
 Missing paths and regular files fail immediately with a non-zero exit status.
 
-The PLAN header shows `done/total`, the current step elapsed time, and the number of pending (`[ ]`) steps. Its progress bar uses the working colour for completed steps and the hint colour for remaining steps; empty plans show `0/0`. Timing starts when PLAN first observes `[~]`, not when the file was written.
+The PLAN border shows `done/total`, the current step elapsed time, and remaining steps (`total - done`). Previous, current, and next steps occupy separate body rows. Completed rows use the success color, the current row uses bold ink, and upcoming rows use the hint color. Its progress bar uses the working colour for completed steps and the hint colour for remaining steps; empty plans show `0/0`. Timing starts when PLAN first observes `[~]`, not when the file was written.
 
 DETAIL shows up to eight recent NOW actions, newest last, within the available height. Empty thinking events are omitted. PHASE and NOW share directory-wrapper stripping before command classification. Leading `cd <dir> &&` and `cd <dir>;` wrappers preserve the following command, including unspaced separators and quoted directories glued directly to the command. Fallbacks with `||` and dangling separators remain visible. Task prompts use the same path shortening.
 
 DETAIL NOW rows use `HH:MM:SS  verb  object` with muted timestamps, working-colour verbs, and ink-colour objects. `NO_COLOR` disables these colours and PLAN bar colours. Actions include read, search, edit, run, think, and write. Paths inside `AI_PROJECT` are relative; home paths use `~`, including bare `~user` and paths attached to short flags. Shell delimiters remain visible. Long rows are truncated by terminal cells. The worker `.log` files retain complete output; raw-log access is unchanged. If no timing ledger exists, log-derived actions use the log modification time.
+
+DETAIL phase chips use success, working, hint, and failure colors with matching glyphs. Durations use minutes and seconds above one minute. Idle workers show `—`; failed workers mark their last observed phase with `✗`. Selection uses a separate `▸` column.
+
+If Claude exits with a nonzero code, the run and pane become failed. The crash message shows the exit code, saved run directory, and running worker count. Inspect worker output before pressing Enter to close the session. Restart is not available.

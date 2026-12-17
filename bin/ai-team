@@ -366,7 +366,28 @@ rc=\$?
 python3 -I $(q "$BIN/../share/connectors.py") $(q "$run") $(q "$name")
 # claude exited → the team is done: close worker panes and the session.
 # A crash (rc != 0) keeps the panes until Enter, so the user can read the error and what the helpers did.
-[ "\$rc" -ne 0 ] && { printf '\\nclaude exited with rc=%s — Enter closes the team session: ' "\$rc"; read -r _; }
+if [ "\$rc" -ne 0 ]; then
+  printf 'failed\\n' > $(q "$run/claude.status")
+  tmux set -p -t "\$TMUX_PANE" @st failed
+  if [ "\$(tmux display -p -t "\$TMUX_PANE" '#{window_zoomed_flag}:#{pane_active}')" = 1:1 ]; then
+    tmux resize-pane -Z -t "\$TMUX_PANE"
+  fi
+  tmux set -w -t "\$TMUX_PANE" @team_layout_focus 0
+  . $(q "$BIN/../share/theme.sh")
+  if [ -n "\${NO_COLOR:-}" ]; then ansi() { :; }; fi
+  running=0
+  for status in $(q "$run")/*.status; do
+    [ -f "\$status" ] || continue
+    [ "\$status" = $(q "$run/claude.status") ] && continue
+    case "\$(cat "\$status")" in running|stalled) running=\$((running+1));; esac
+  done
+  worker_label=workers
+  [ "\$running" -ne 1 ] || worker_label=worker
+  reset=''
+  [ -n "\${NO_COLOR:-}" ] || reset=\$(printf '\\033[0m')
+  printf '\\n%s✗ claude exited with rc=%s%s\\nRun saved: %s\\n%s %s still running. Inspect TEAM and DETAIL before closing.\\nEnter closes the team session: %s' "\$(ansi "\$T_BAD")" "\$rc" "\$reset\$(ansi "\$T_INK")" $(q "$run") "\$running" "\$worker_label" "\$reset"
+  read -r _
+fi
 tmux kill-session -t $(q "$sess")
 EOF
 chmod +x "$run/orchestrator.sh"
@@ -391,7 +412,7 @@ main=$(tmux new-session -d -e "AI_THEME=$AI_THEME" -e "AI_LAYOUT=$AI_LAYOUT" -P 
 [ -n "$main" ] || { echo "ai-team: tmux could not start session $sess (run: $run)" >&2; exit 1; }
 tmux set -p -t "$main" @label "CLAUDE · orchestrator"
 tmux set -p -t "$main" @color "$T_ACC"
-tmux set -p -t "$main" @st running
+tmux if-shell -F -t "$main" '#{==:#{@st},}' "set-option -p -t $main @st running"
 echo "$main" > "$run/claude.pane"   # ai-claude-state updates @st on this pane
 
 # Classic keeps a single truncated brief line; other presets wrap the full-width band.
@@ -498,6 +519,13 @@ tmux select-layout -t "$main" main-vertical
 # undid the one for the new height. Serialized, the last run reads the final height.
 exec 9> "$(dirname "$0")/layout.lock"; flock 9
 pending="$(dirname "$0")/layout.pending"
+if [ "$(tmux show -wqv -t "$main" @team_layout_focus)" = 1 ]; then
+  if [ "$(tmux display -p -t "$main" '#{window_zoomed_flag}:#{pane_active}')" = 1:1 ]; then
+    touch "$pending"
+    exit 0
+  fi
+  tmux set -w -t "$main" @team_layout_focus 0
+fi
 if [ "$(tmux display -p -t "$main" '#{window_zoomed_flag}')" = 1 ]; then
   touch "$pending"
   exit 1
@@ -510,23 +538,21 @@ take() {
   local c=$(( $3 - dh )) m=$(( $1 - $2 )); [ "$c" -gt "$m" ] && c=$m; [ "$c" -gt 0 ] && echo "$c" || echo 0; }
 bh=1; ph=4
 if [ "$preset" != classic ] && [ "$H" -ge 35 ]; then bh=3; fi
-if [ "$preset" != classic ] && [ "$H" -lt 35 ]; then ph=2; fi
-if [ "$(tmux show -wqv -t "$main" @team_layout_focus)" = 1 ]; then focus=1; else focus=0; fi
-action_rows=0
+if [ "$preset" != classic ] && [ "$H" -lt 35 ]; then ph=3; fi
 lh=$((n+1)); lmin=$((lh < 3 ? lh : 3))
-case "$(cat "$(dirname "$0")/claude.status" 2>/dev/null)" in waiting|permission) action_rows=2; lh=$((lh+2)); lmin=$((lmin+2));; esac
-[ "$focus" = 0 ] || lh=$((1+action_rows))
+case "$(cat "$(dirname "$0")/claude.status" 2>/dev/null)" in waiting|permission) lh=$((lh+2)); lmin=$((lmin+2));; esac
 dh=$(( H - 4 - bh - ph - lh ))
-c=$(take "$ph" 2 6); ph=$((ph-c)); dh=$((dh+c))
+c=$(take "$ph" 3 6); ph=$((ph-c)); dh=$((dh+c))
 c=$(take "$lh" "$lmin" 6); lh=$((lh-c)); dh=$((dh+c))
 # Below the useful TEAM minimum, keep every pane positive.
 while [ "$dh" -lt 1 ] && [ "$lh" -gt 1 ]; do lh=$((lh-1)); dh=$((dh+1)); done
+while [ "$dh" -lt 1 ] && [ "$ph" -gt 1 ]; do ph=$((ph-1)); dh=$((dh+1)); done
 [ "$dh" -gt 0 ] || exit 1
 # Describe the whole tree: adjacent resize-pane calls redistribute space into BRIEF.
 # Top cell includes the window's top border; lower labels occupy split separators.
 W=$(tmux display -p -t "$bp" '#{window_width}')
 L=$((W * 55 / 100)); R=$((W-L-1))
-layout=$(python3 -I - "$W" "$H" "$L" "$R" "$main" "$lp" "$dp" "$pp" "$bp" "$lh" "$dh" "$ph" "$bh" "$preset" "$focus" <<'GEOMETRY'
+layout=$(python3 -I - "$W" "$H" "$L" "$R" "$main" "$lp" "$dp" "$pp" "$bp" "$lh" "$dh" "$ph" "$bh" "$preset" <<'GEOMETRY'
 import sys
 w,h,l,r=map(int,sys.argv[1:5])
 ids=[s.lstrip('%') for s in sys.argv[5:10]]
@@ -565,8 +591,9 @@ LAYOUT
 chmod +x "$run/layout.sh"
 "$run/layout.sh"
 if [ "$AI_LAYOUT" = focus ]; then
+  tmux select-pane -t "$main"
+  tmux resize-pane -Z -t "$main"
   tmux set -w -t "$main" @team_layout_focus 1
-  "$run/layout.sh"
 fi
 # y is unused by tmux's default prefix table. Empty response releases the pin. "%%%" = the answer with its
 # quotes escaped, inside double quotes: with '%%' an apostrophe typed at the prompt ended the string and the
@@ -589,13 +616,18 @@ tmux set -w -t "$main" @team_brief "$(q "$run/brief-popup.sh")"
   echo '#!/bin/bash'
   printf 'main=%q; layout_script=%q\n' "$main" "$run/layout.sh"
   cat <<'TOGGLE'
-if [ "$(tmux display -p -t "$main" '#{window_zoomed_flag}')" = 1 ]; then exit 0; fi
-if [ "$(tmux show -wqv -t "$main" @team_layout_focus)" = 1 ]; then
+exec 9> "$(dirname "$0")/layout.lock"; flock 9
+if [ "$(tmux display -p -t "$main" '#{window_zoomed_flag}:#{pane_active}')" = 1:1 ]; then
+  tmux resize-pane -Z -t "$main"
   tmux set -w -t "$main" @team_layout_focus 0
+  flock -u 9
   "$layout_script"
 else
+  tmux set -w -t "$main" @team_layout_focus 0
+  [ "$(tmux display -p -t "$main" '#{window_zoomed_flag}')" != 1 ] || exit 0
+  tmux select-pane -t "$main"
+  tmux resize-pane -Z -t "$main"
   tmux set -w -t "$main" @team_layout_focus 1
-  "$layout_script"
 fi
 TOGGLE
 } > "$run/focus.sh"

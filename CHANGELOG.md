@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.48.0 — 2026-12-17
+
+- Keep previous, current, and next PLAN steps visible, with state colors and accurate remaining counts.
+- Preserve worker state glyphs beside selection markers; show idle phases as a dash and failed phases with a cross.
+- Color DETAIL phase chips and format durations in minutes and seconds without stranding a final chip.
+- Persist orchestrator crashes as failed and show the exit code, saved run, running workers, and close action.
+- Make focus fill the window with CLAUDE; use `prefix t` to restore the side panes.
+- Synchronize focus with native zoom, preserve other pane zooms, and reveal TEAM and DETAIL after focused crashes.
+- Keep the current PLAN step visible in one row and allow nine-row layouts.
+- Use singular worker counts and reset crash message styling; preserve `NO_COLOR`.
+- Reflow panes after resizing focused CLAUDE and using native unzoom; remove the redundant initial focused layout call.
+- Reset terminal styling after the crash close prompt and isolate git-guard fixtures from watchdog logs.
+- Align contributor Python checks with CI and run pane-content checks in both CI workflows. Wait for complete frames instead of a fixed capture delay.
+- Rollback: revert the 0.48.0 patch. Existing run files require no migration.
+
 ## 0.47.0 — 2026-12-17
 
 - Render DETAIL Markdown with theme colors, readable headings, muted code, bullets, and preserved link URLs.

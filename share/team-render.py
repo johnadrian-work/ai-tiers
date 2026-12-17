@@ -78,16 +78,16 @@ if action:
 role = cols >= 66
 model = cols >= 86
 phase = cols >= 79  # PHASE drops before ROLE when the pane narrows
-header = '  ' + cell('AGENT', 6) + cell('STATE', 17) + (cell('PHASE', 10) if phase else '') + cell('TASK', 5) + cell('TIME', 7, True)
+header = '    ' + cell('AGENT', 6) + cell('STATE', 17) + (cell('PHASE', 10) if phase else '') + cell('TASK', 5) + cell('TIME', 7, True)
 if role: header += cell('ROLE', 12)
 if model: header += cell('MODEL', 6)
 compact = rows - len(frame) <= 1
 if compact:
     parts = []
     for a, state, task, start, end, queue, specialty, model_name, unseen, phase_name in agents:
-        symbol = '▸' if a == focus else {'running': '●', 'done': '✓', 'failed': '✗'}.get(state, '○')
+        symbol = {'running': '●', 'stalled': '!', 'queued': '…', 'done': '✓', 'failed': '✗'}.get(state, '○')
         label = phase_name if state in ('running', 'stalled') else 'new answer' if state == 'done' and unseen == '1' else 'answered' if state == 'done' else state
-        parts.append(f'{symbol} {a} {label}')
+        parts.append(f"{'▸ ' if a == focus else ''}{symbol} {a} {label}")
     frame.append((' · '.join(parts), hint))
 else:
     frame.append((header + 'VERDICT', ''))
@@ -115,7 +115,7 @@ for a, state, task, start, end, queue, specialty, model_name, unseen, phase_name
         verdict = '/'.join(verdicts.get((a, (str(task).lstrip('0') or '0')), [])) or ('unchecked' if state == 'done' else '—')
     if state in ('running', 'stalled', 'done', 'failed'):
         elapsed = duration((now if state in ('running', 'stalled') else number(end)) - number(start))
-    text = ('▸' if a == focus else symbol) + ' ' + cell(a, 6) + cell(label, 17) + (cell(phase_name, 10) if phase else '') + cell(task_label, 5) + cell(elapsed, 7, True)
+    text = ('▸ ' if a == focus else '  ') + symbol + ' ' + cell(a, 6) + cell(label, 17) + (cell(phase_name, 10) if phase else '') + cell(task_label, 5) + cell(elapsed, 7, True)
     if role: text += cell(specialty, 12)
     if model: text += cell('—' if model_name == '-' else model_name, 6)
     frame.append((text + verdict, color))

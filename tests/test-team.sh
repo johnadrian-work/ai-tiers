@@ -864,6 +864,7 @@ sleep 1.3
 check "HUP stops worker and watchdog" "$rc:$(cat "$R/agy.status")" "130:failed"
 AI_STALL_SECS=0 ai-task agy x >/dev/null 2>&1; check "AI_STALL_SECS=0 → rc 2" "$?" 2
 
+R="$T/runs/watch/git"; mkdir -p "$R"; printf 'agy=auto\n' > "$R/team.env"; export AI_RUN="$R"
 mkdir -p "$T/git-project"
 git -C "$T/git-project" init -q
 touch "$T/git-project/removed"

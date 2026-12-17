@@ -118,7 +118,7 @@ with tempfile.TemporaryDirectory() as tmp:
     (run/'plan.md').unlink()
     (run/'agy.phases').unlink()
     out = render('--roster')
-    lines = [l for l in out.splitlines() if re.match('[○✓].*(codex|agy)', l)]
+    lines = [l for l in out.splitlines() if re.match('  [○✓].*(codex|agy)', l)]
     assert len(lines)==2, out
     assert 'idle' in lines[0] and 'answered' in lines[1], lines
     assert lines[0].index('review') == lines[1].index('review'), lines
@@ -136,7 +136,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # Terminal-cell alignment: accents and CJK consume different byte/cell widths.
     (run/'team.env').write_text('codex=\u0219tiin\u021b\u0103\nagy=漢字\n')
     out=render('--roster')
-    lines=[l for l in out.splitlines() if re.match('[○✓].*(codex|agy)', l)]
+    lines=[l for l in out.splitlines() if re.match('  [○✓].*(codex|agy)', l)]
     assert cells(lines[0].split('\u0219tiin\u021b\u0103')[0]) == cells(lines[1].split('漢字')[0]), lines
     assert cells(lines[0].rsplit('—',1)[0]) == cells(lines[1].split('partial')[0]), lines
     out=render('--detail',8); assert out.splitlines()[6].strip() == '… +26 more lines', out
@@ -150,13 +150,13 @@ with tempfile.TemporaryDirectory() as tmp:
     (run/'plan.md').write_text(''); empty=render('--plan'); assert 'no steps yet' in empty
     (run/'plan.md').write_text('text'); assert 'plan.md has no checklist lines' in render('--plan')
     (run/'plan.md').write_text('- [x] one\n- [x] two\n- [~] current\n- [ ] next step\n- [ ] five\n- [ ] six\n')
-    out=render('--plan'); assert not any(t in out.split() for t in ('one','two','five','six')), out
-    assert '✓ 2 steps done' in out and '● current' in out and 'next: next step (+2 after)' in out, out
+    out=render('--plan'); assert not any(t in out.split() for t in ('one','five','six')), out
+    assert '✓ two' in out and '● current ← now' in out and '○ next step' in out, out
     (run/'claude.status').write_text('waiting'); out=render('--roster'); assert 'ACT NOW' in out and 'claude needs you' in out and 'reply in the left pane' in out
     out=render('--roster',6)
     assert 'codex' in out and 'agy' in out and 'ACT NOW' in out, out
     (run/'claude.status').write_text('permission'); assert 'claude approve' in render('--roster')
-    (run/'claude.status').write_text('running'); out=render('--roster'); assert 'ACT NOW' not in out and out.splitlines()[0].startswith('  AGENT'), out
+    (run/'claude.status').write_text('running'); out=render('--roster'); assert 'ACT NOW' not in out and out.splitlines()[0].startswith('    AGENT'), out
     # Numeric verdict identity, inactive stale tasks, queue and exact row attribution.
     (run/'claude.status').write_text('running')
     (run/'agy.cur').write_text('01\t1\t0\n')
@@ -187,10 +187,10 @@ with tempfile.TemporaryDirectory() as tmp:
     (run/'qwen.status').write_text('running')
     (run/'w1.status').write_text('running')
     out=render('--roster',4,100)
-    assert out.splitlines()[1].startswith('▸ codex') and out.splitlines()[2].startswith('! agy'), out
+    assert out.splitlines()[1].startswith('▸ ✗ codex') and out.splitlines()[2].startswith('  ! agy'), out
     assert out.splitlines()[3].startswith('  +5 · qwen w1 w2 w3 w4'), out
     out=render('--roster',8,70)
-    assert len(out.splitlines()) == 8 and out.splitlines()[1].startswith('▸ codex'), out
+    assert len(out.splitlines()) == 8 and out.splitlines()[1].startswith('▸ ✗ codex'), out
     assert all(cells(line)<=70 for line in out.splitlines()), out
     env.pop('TEST_FOCUS')
     (run/'team.env').write_text('agy=review\n')
@@ -210,7 +210,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # A model beginning with '-' remains byte-for-byte intact; focus marker visible.
     (run/'agy.tasks').write_text('1\tstart\t0\t-x\n')
     env['TEST_FOCUS']='agy'
-    out=render('--roster'); assert out.splitlines()[1].startswith('▸ agy') and '-x' in out.splitlines()[1], out
+    out=render('--roster'); assert out.splitlines()[1].startswith('▸ ● agy') and '-x' in out.splitlines()[1], out
     env.pop('TEST_FOCUS')
     # A missing status mtime between reads falls back to now, no arithmetic error.
     (mock/'stat').write_text('#!/bin/sh\ncase "$*" in *claude.status*) exit 1;; esac\nexec /usr/bin/stat "$@"\n')
@@ -290,7 +290,7 @@ with tempfile.TemporaryDirectory() as tmp:
     hook=source.split("cat <<'LAYOUT'\n",1)[1].split('\nLAYOUT',1)[0]
     (mock/'tmux').write_text('#!/bin/sh\ncase "$*" in *window_height*) echo "$TEST_HEIGHT";; *window_width*) echo 209;; *select-layout*) printf "%s" "$4" > "$TEST_LAYOUT";; esac\n')
     layout=root/'layout.sh'
-    for n,h,expected in [(3,49,[4,36,4,1]),(7,49,[8,32,4,1]),(1,16,[2,6,3,1]),(2,16,[3,6,2,1]),(3,16,[3,6,2,1]),(7,15,[3,5,2,1])]:
+    for n,h,expected in [(3,49,[4,36,4,1]),(7,49,[8,32,4,1]),(1,16,[2,6,3,1]),(2,16,[3,5,3,1]),(3,16,[3,5,3,1]),(7,15,[3,4,3,1])]:
         layout.write_text(f'preset=classic; bp=%4; pp=%3; lp=%1; dp=%2; main=%0; n={n}\n'+hook)
         subprocess.run(['bash',layout],env=dict(env,TEST_HEIGHT=str(h),TEST_LAYOUT=str(root/'geometry')),check=True)
         geometry=(root/'geometry').read_text()

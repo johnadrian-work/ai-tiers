@@ -36,6 +36,8 @@ shellcheck -S warning \
 
 # Python syntax and unit checks
 python3 -m py_compile \
+  share/md-render.py tests/test-md-render.py tests/test-theme-contrast.py \
+  tests/test-pane-redraw.py tests/test-pane-content.py \
   share/setup.py tests/test-setup.py \
   share/config.py share/connectors.py tests/test-config.py \
   share/phases.py tests/test-phases.py \
@@ -45,6 +47,9 @@ python3 -I tests/test-codex-sandbox.py --unit-only
 python3 -I tests/test-pane-content.py
 python3 -I tests/test-config.py
 python3 -I tests/test-setup.py
+python3 -I tests/test-pane-redraw.py
+python3 -I tests/test-md-render.py
+python3 -I tests/test-theme-contrast.py
 
 # Shell and tmux suites
 tests/test-ai.sh

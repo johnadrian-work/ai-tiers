@@ -88,32 +88,24 @@ def plan_frame(run, width, rows, layout):
     cur = next((i for i, (mark, _) in enumerate(steps) if mark == '~'),
                next((i for i, (mark, _) in enumerate(steps) if mark == ' '), -1))
     timer = '—' if elapsed is None else f'{elapsed//60}m{elapsed%60:02d}s'
-    header = f'PLAN · {done}/{total}  current step {timer} · ~{pending} left'
+    header = f'PLAN · {done}/{total}  current step {timer} · ~{total-done} left'
     output = []
     if not total:
         output = ['plan.md has no checklist lines' if text else 'no steps yet · claude writes the plan here']
     elif done == total:
         output = [f'All {total} ' + ('step' if total == 1 else 'steps') + ' done · last: ' + steps[-1][1]]
-    elif layout == 'classic':
-        if done and rows > 4: output.append(f'✓ {done} ' + ('step' if done == 1 else 'steps') + ' done')
-        for mark, label in steps:
-            if mark == '~': output.append('● ' + label)
-        todo = next((label for mark, label in steps if mark == ' '), None)
-        if todo is not None: output.append('next: ' + todo + (f' (+{pending-1} after)' if pending > 1 else ''))
     else:
-        start = max(0, cur-2, cur-rows+3)
-        for i in range(start, min(total, start + max(1, rows-2))):
+        # Show the current step alone when only one row is available.
+        start = cur if rows == 1 else max(0, cur-1)
+        stop = cur+1 if rows == 1 else min(total, cur+2)
+        for i in range(start, stop):
             mark, label = steps[i]
             output.append('● ' + clip_cells(label, width-8) + ' ← now' if i == cur else ('✓ ' if mark.lower() == 'x' else '○ ') + label)
-    if rows <= 2 and cur >= 0:
-        prefix = f'PLAN {done}/{total} · ~{pending} left · ' if width < 52 else header + ' · '
-        header = prefix + clip_cells(steps[cur][1], max(1, width-len(prefix)-6)) + ' ← now'
-    print('PLAN' + (f' · {done}/{total}' if total else ''))
-    print(clip_cells(header, width))
-    if rows > 1:
+    print(header)
+    if rows > len(output):
         filled = width * done // total if total else 0
         print('━' * filled + '─' * (width-filled))
-    for row in output[:max(0, rows-2)]: print(clip_cells(row, width))
+    for row in output[:rows]: print(clip_cells(row, width))
 
 
 def shorten_paths(text, project=None, home=None):
@@ -236,7 +228,9 @@ def read_events(run, agent):
 
 
 def current(run, agent, state, offset=0, unseen='1'):
-    if state in ('idle', 'queued'):
+    if state == 'idle':
+        return '—'
+    if state == 'queued':
         return 'queued'
     if state == 'done':
         return 'answer' if unseen == '1' else 'seen'
@@ -304,14 +298,21 @@ def detail(run, agent, state, offset, unseen, width, height):
             except (OSError, IndexError): pass
         elapsed['answer'] = max(0, seen_at - end)
         if phase == 'seen': elapsed['seen'] = max(0, time.time() - seen_at)
+    def duration(seconds):
+        seconds = int(seconds)
+        return f'{seconds}s' if seconds < 60 else f'{seconds//60}m{seconds%60:02d}s'
+
     chips = []
     for p in PHASES:
         if p == "editing" and not any(e.get("writable") for e in events): continue
-        glyph = '●' if p == phase else '✓' if (p == 'queued' and phase != 'queued') or p in elapsed or (p == 'answer' and phase == 'seen') else '○'
-        chips.append(f'{glyph} {p}' + (f' {int(elapsed[p])}s' if p in elapsed else ''))
+        glyph = ('✗' if state == 'failed' else '●') if p == phase else '✓' if (p == 'queued' and phase != 'queued') or p in elapsed or (p == 'answer' and phase == 'seen') else '○'
+        chips.append(f'{glyph} {p}' + (f' {duration(elapsed[p])}' if p in elapsed else ''))
     strip_rows = []
-    if int(height) < 10:
-        strip_rows.append(f'● {phase}' + (f' {int(elapsed[phase])}s' if phase in elapsed else ''))
+    if state == 'idle':
+        strip_rows.append('—')
+    elif int(height) < 10:
+        glyph = '✗' if state == 'failed' else '●'
+        strip_rows.append(f'{glyph} {phase}' + (f' {duration(elapsed[phase])}' if phase in elapsed else ''))
     # Wrap whole chips, never split words or terminal controls.
     row = ''
     for chip in ([] if strip_rows else chips):
@@ -319,6 +320,11 @@ def detail(run, agent, state, offset, unseen, width, height):
             strip_rows.append(row); row = ''
         row += (' · ' if row else '') + chip
     if row: strip_rows.append(row)
+    # Balance the last two rows so one pending chip is never stranded alone.
+    if len(strip_rows) > 1 and ' · ' not in strip_rows[-1] and ' · ' in strip_rows[-2]:
+        previous, last = strip_rows[-2].rsplit(' · ', 1)
+        if len(last) + 3 + len(strip_rows[-1]) <= width:
+            strip_rows[-2:] = [previous, last + ' · ' + strip_rows[-1]]
     for row in strip_rows: print(clip_cells(row, width))
     events = [e for e in events if e.get('action') != 'task started' and readable_action(e.get('action', '')).strip() != 'think']
     capacity = max(0, min(8, int(height) - (5 if int(height) >= 10 else 3) - len(strip_rows)))
@@ -375,7 +381,7 @@ if __name__ == '__main__':
     elif mode == 'plan':
         done, total, pending, elapsed = plan_progress(args[0])
         timer = '—' if elapsed is None else f'{elapsed//60}m{elapsed%60:02d}s'
-        print(f'PLAN · {done}/{total}  current step {timer} · ~{pending} left')
+        print(f'PLAN · {done}/{total}  current step {timer} · ~{total-done} left')
         width = max(1, int(args[1]))
         filled = width * done // total if total else 0
         print(filled)

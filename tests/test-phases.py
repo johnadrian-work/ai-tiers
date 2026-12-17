@@ -18,6 +18,32 @@ spec.loader.exec_module(phases)
 
 
 class Phases(unittest.TestCase):
+    def test_crash_message_counts_and_color_reset(self):
+        source = (ROOT/'bin/ai-team').read_text()
+        message = source.split('  worker_label=workers\n', 1)[1].split('  read -r _', 1)[0]
+        message = 'worker_label=workers\n' + message.replace('\\$', '$').replace('\\\\', '\\')
+        message = message.replace('$(q "$run")', 'saved-run')
+        for count in (0, 1, 2):
+            for no_color in ('', '1'):
+                env = dict(os.environ, running=str(count), rc='3', NO_COLOR=no_color)
+                script = 'ansi() { [ -n "$NO_COLOR" ] || printf "\\033[31m"; }; T_BAD=bad; T_INK=ink;\n' + message
+                result = subprocess.check_output(['bash', '-c', script], env=env, text=True)
+                self.assertIn(f"{count} {'worker' if count == 1 else 'workers'} still running", result)
+                self.assertIn('Enter closes the team session:', result)
+                if no_color:
+                    self.assertNotIn('\x1b', result)
+                else:
+                    self.assertIn('rc=3\x1b[0m\x1b[31m', result)
+
+    def test_one_row_plan_shows_current_step(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp)/'plan.md').write_text('- [x] Previous\n- [~] Current\n- [ ] Next\n')
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                phases.plan_frame(tmp, 80, 1, 'classic')
+            self.assertIn('● Current ← now', out.getvalue())
+            self.assertNotIn('Previous', out.getvalue())
+
     def test_classification(self):
         for line, expected in (
             ('/bin/bash -lc "cat README.md" in /repo', 'reading'),
@@ -113,8 +139,42 @@ class Phases(unittest.TestCase):
                 out = subprocess.check_output(['python3', '-I', str(ROOT/'share/phases.py'),
                     'frame', tmp, 'codex', state, '0', '0', '49', '20'], text=True).splitlines()
                 self.assertEqual(out[0], count)
-                self.assertIn('● ' + ('reading' if state == 'running' else 'queued'), '\n'.join(out[1:]))
+                self.assertIn('—' if state == 'idle' else '● ' + ('reading' if state == 'running' else 'queued'), '\n'.join(out[1:]))
                 if state != 'running': self.assertNotIn('old', '\n'.join(out))
+
+    def test_failed_phase_and_duration_chips(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/'codex.cur').write_text('1 1 0')
+            (root/'codex.log').write_text('exec\ncat README.md\n')
+            (root/'codex.status').write_text('failed')
+            (root/'codex.phases').write_text(json.dumps(dict(task='1', time=100, phase='reading')))
+            os.utime(root/'codex.status', (243, 243))
+            for height in (8, 20):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    phases.detail(tmp, 'codex', 'failed', '0', '0', '89', str(height))
+                self.assertIn('✗ reading 2m23s', out.getvalue())
+                self.assertNotIn('●', out.getvalue())
+                self.assertNotIn('143s', out.getvalue())
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                phases.detail(tmp, 'codex', 'running', '0', '0', '89', '20')
+            strip = out.getvalue().split('NOW')[0].strip().splitlines()
+            self.assertTrue(all(' · ' in row for row in strip), strip)
+            (root/'codex.phases').unlink()
+            self.assertEqual(phases.current(tmp, 'codex', 'failed'), 'reading')
+            self.assertEqual(phases.current(tmp, 'codex', 'idle'), '—')
+
+    def test_selection_preserves_state_glyph(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for rows in ('1', '8'):
+                for state, glyph in [('running', '●'), ('stalled', '!'), ('queued', '…'), ('idle', '○'), ('done', '✓'), ('failed', '✗')]:
+                    args = ['python3', '-I', str(ROOT/'share/team-render.py'), tmp,
+                            '100', rows, '100', 'codex', '', '0'] + ['']*6
+                    row = ['codex', state, '1', '90', '95', '0', 'review', '-', '0', 'reading']
+                    out = subprocess.check_output(args, input='\t'.join(row)+'\n', text=True)
+                    self.assertIn('▸ ' + glyph + ' codex', out)
 
     def test_real_agy_fixture(self):
         with tempfile.TemporaryDirectory() as tmp:

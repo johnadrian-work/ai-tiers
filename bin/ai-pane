@@ -15,7 +15,7 @@ set -uo pipefail
 
 # Colours come from share/theme.sh (0.26.0), the same file ai-team reads: ink / muted / hint, the run colour only
 # for "working", status colours for ✓ ✗.
-# B is intentionally empty: no bold in a read-only panel — the border already says which pane is active.
+# Bold marks the current PLAN step and active DETAIL phase.
 BIN="$(dirname "$(readlink -f "$0")")"
 # Byte-oriented filtering: keep valid UTF-8, drop invalid bytes, C0/C1 and ESC sequences.
 clean() {
@@ -36,6 +36,7 @@ if [ "${1:-}" = "--phase" ]; then phase_of "${2:-}"; exit; fi
 . "$BIN/../share/theme.sh" || { echo "ai-pane: missing $BIN/../share/theme.sh (theme)" >&2; exit 1; }
 TXT=$(ansi "$T_INK"); MUTED=$(ansi "$T_MUTED"); HINT=$(ansi "$T_HINT"); RUN=$(ansi "$T_RUN")
 OK=$(ansi "$T_OK"); BAD=$(ansi "$T_BAD"); B=''; NC=$'\033[0m'
+BOLD=$'\033[1m'; [ -z "${NO_COLOR:-}" ] || BOLD=''
 ATT=$(ansi "$T_ATT")
 NC+=$TXT
 if [ -n "$T_GROUND" ]; then
@@ -95,7 +96,7 @@ if [ "${1:-}" = "--plan" ]; then
   run="${2:-}"; [ -d "$run" ] || { echo "usage: ai-pane --plan <run_dir>" >&2; exit 2; }
   f="$run/plan.md"
   draw_plan() {
-    local cols rows w line lbl
+    local cols rows w line lbl color
     local frame=()
     cols=$(num "$(size cols)" 80); rows=$(num "$(size lines)" 10)
     w=$((cols-6)); [ "$w" -ge 3 ] || w=3
@@ -109,7 +110,9 @@ if [ "${1:-}" = "--plan" ]; then
       if [[ "$line" =~ ^(━*)(─*)$ ]]; then
         printf '%s%s%s%s%s%s%s\033[K' "$separator" "$PAD" "$RUN" "${BASH_REMATCH[1]}" "$HINT" "${BASH_REMATCH[2]}" "$NC"
       else
-        printf '%s%s%s%s%s\033[K' "$separator" "$PAD" "$MUTED" "$line" "$NC"
+        color=$HINT
+        case "$line" in '✓ '*) color=$OK ;; '● '*) color="$TXT$BOLD" ;; esac
+        printf '%s%s%s%s%s\033[K' "$separator" "$PAD" "$color" "$line" "$NC"
       fi
       separator=$'\n'
     done
@@ -465,6 +468,13 @@ draw_detail() {  # the followed agent: border label + colour, 1-2 lines of the t
       for phase_line in "${phase_lines[@]}"; do
         if [[ "$phase_line" =~ ^([0-9:-]{8})[[:space:]]{2}([a-z]+)(.*)$ ]]; then
           printf '%s%s  %s%s%s%s%s\n' "$MUTED" "${BASH_REMATCH[1]}" "$RUN" "${BASH_REMATCH[2]}" "$TXT" "${BASH_REMATCH[3]}" "$NC"
+        elif [[ "$phase_line" = [✓●○✗]* ]]; then
+          phase_line=${phase_line//✓/$OK✓}
+          phase_line=${phase_line//●/$RUN$BOLD●}
+          phase_line=${phase_line//○/$HINT○}
+          phase_line=${phase_line//✗/$BAD✗}
+          phase_line=${phase_line// · /$NC · }
+          printf '%s%s\n' "$phase_line" "$NC"
         else
           printf '%s\n' "$phase_line"
         fi
