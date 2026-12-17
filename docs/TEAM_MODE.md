@@ -1,6 +1,6 @@
 # Team Mode (`ai team`) — Workflow, Layout, Isolation, and Operations
 
-> Version: 0.46.1 · Source of truth: `bin/` and `share/`. If this guide and the code disagree, the code wins.
+> Version: 0.47.0 · Source of truth: `bin/` and `share/`. If this guide and the code disagree, the code wins.
 
 ## 1. Overview
 
@@ -32,9 +32,11 @@ Select the layout preset with `AI_LAYOUT=plan-top|classic|focus` (default: `plan
 
 - **`plan-top` (default):** full-width `BRIEF` above full-width `PLAN`; `CLAUDE` on the left, `TEAM` and `DETAIL` stacked on the right.
 - **`classic`:** `CLAUDE` on the left; `TEAM`, `DETAIL`, `PLAN`, and `BRIEF` stacked on the right.
-- **`focus`:** collapses `TEAM` to one row (plus `ACT NOW` rows when orchestrator input is needed), giving more room to `CLAUDE` and `DETAIL`.
+- **`focus`:** zooms `CLAUDE` to the full window width. Worker states remain in the status bar; `prefix t` restores the side panes.
 
-At window heights below 35 rows, `BRIEF` shrinks to 1 row and `PLAN` to 2 rows; otherwise `BRIEF` uses up to 3 rows and `PLAN` up to 4. `BRIEF` wraps at word boundaries using Unicode display-cell widths and truncates overflow with `…`. Resizing while a pane is zoomed preserves zoom and defers layout recomputation via `layout.pending` until unzoom.
+Native `prefix z` unzoom also exits focus; the next `prefix t` focuses CLAUDE immediately. Zooming another pane remains intact. A focused orchestrator crash reveals TEAM and DETAIL before the close prompt.
+
+At window heights below 35 rows, `BRIEF` shrinks to 1 row and `PLAN` to 3 rows (down to 1 row when needed to keep every pane visible); otherwise `BRIEF` uses up to 3 rows and `PLAN` up to 4. `BRIEF` wraps at word boundaries using Unicode display-cell widths and truncates overflow with `…`. Resizing while a pane is zoomed preserves zoom and defers layout recomputation via `layout.pending` until unzoom.
 
 ### Live status, phases, and unseen tracking
 
@@ -42,7 +44,7 @@ At window heights below 35 rows, `BRIEF` shrinks to 1 row and `PLAN` to 2 rows; 
 - **Worker phases (`share/phases.py`):** a single watcher (`share/phases.py watch`), started by `ai-task` under the agent lock, polls the agent log (50 ms resolution) and writes `<agent>.phases` JSONL entries (`task`, `writable`, `time`, `phase`, `action`).
   - Phase progression: `queued → reading → searching → analyzing → editing → testing → answer → seen` (`editing` appears only on `--write` tasks).
   - `TEAM` shows `PHASE` at width >= 79 columns, `ROLE` at >= 66, and `MODEL` at >= 86; below 79 columns, `STATE` shows the active phase for running workers.
-  - `DETAIL` shows the phase strip with observed durations, recent `NOW` actions, and rendered output (`batcat` markdown when installed) plus recorded verdicts.
+  - `DETAIL` shows the phase strip with observed durations, recent `NOW` actions, and Markdown output rendered by `share/md-render.py` with theme colors, plus recorded verdicts. It falls back to plain wrapped text if Python or `share/md-render.py` fails. With a nonempty `NO_COLOR`, it prints plain text.
 - **Unseen results and attention jump:** completed or failed tasks stay marked `new answer` / `failed · not seen` in `TEAM` (and `N unseen` in the status bar) until `DETAIL` displays them while the session is attached, the window is active, and no other pane is zoomed. Acknowledgment is written atomically to `<agent>.<task>.seen`.
   - `prefix u` cycles focus through unseen `failed` → unseen `done` → `stalled` in team order.
   - `prefix y` prompts for an agent name to pin in `DETAIL` (empty Enter returns to auto-follow, which holds each active agent for at least 5 seconds to prevent flicker).
@@ -149,6 +151,10 @@ Free mode passes the user's inherited environment (with internal `AI_*` variable
 | `orchestrator.md` / `.sh` | `ai-team` | System prompt and launcher script for Claude |
 | `hooks.json` | `ai-team` | Claude Code hook wiring for `ai-claude-state` |
 | `claude.status` / `.phase` / `.pane` | `ai-team`, `ai-claude-state` | Orchestrator status, observable phase, and tmux pane ID |
+| `detach.json` / `detach.lock` | `session-state.py` | Detach snapshot with ledger cursors and its session lock |
+| `away-summary.txt` / `away-popup` | `session-state.py` | Reattach summary and active popup marker |
+| `claude.error` | `ai-claude-state`, crash screen | Last failure message, cleared on restart |
+| `claude.restarts` | Crash screen | Number of fresh orchestrator restarts in this run |
 | `.plan-timing.json` | PLAN pane | First observed start epoch per active checklist line; redraws and pane restarts retain elapsed time. Completed or replaced lines are removed. |
 | `plan.md` | Orchestrator (`claude`) | Checklist rendered by `PLAN` (`- [ ]`, `- [~]`, `- [x]`) |
 | `conclusion.md` | Orchestrator (`claude`) | Final synthesis; up to 20 KB passed to optional memory connector on exit |
@@ -173,7 +179,7 @@ Free mode passes the user's inherited environment (with internal `AI_*` variable
 - **Pre-existing `tmux` server environment:** `tmux new-session` inherits the running `tmux` server's environment for new panes unless explicitly propagated (`ai-team` explicitly propagates `AI_THEME`, `AI_LAYOUT`, and configured `orchestrator.sh` variables).
 - **Multi-line paste in brief prompt:** `read -r -e` captures only the first line on multi-line paste; place long briefs in `todos.md` or pass a single line.
 - **Unseen / verdict atomicity:** `verdicts.jsonl` and `<agent>.log` are appended sequentially under `verdict.lock` (not a cross-file transaction). In `ai-wait`, a crash between writing `result` to stdout and touching `reported` can repeat delivery once.
-- **Testing:** run `tests/test-team.sh`, `tests/test-layout.sh`, `tests/test-presets.sh`, `python3 -I tests/test-pane-content.py`, `python3 -I tests/test-config.py`, `python3 -I tests/test-setup.py`, and `python3 -I tests/test-codex-sandbox.py --unit-only`. All suites use local stubs (no network, no API cost).
+- **Testing:** run `tests/test-team.sh`, `tests/test-layout.sh`, `tests/test-presets.sh`, `python3 -I tests/test-pane-content.py`, `python3 -I tests/test-config.py`, `python3 -I tests/test-setup.py`, `python3 -I tests/test-md-render.py`, `python3 -I tests/test-theme-contrast.py`, `python3 -I tests/test-pane-redraw.py`, and `python3 -I tests/test-codex-sandbox.py --unit-only`. All suites use local stubs (no network, no API cost).
 
 ### Help and invalid paths
 
@@ -181,8 +187,43 @@ Free mode passes the user's inherited environment (with internal `AI_*` variable
 `ai-team` validates the project directory before probing workers or prompting for input.
 Missing paths and regular files fail immediately with a non-zero exit status.
 
-The PLAN header shows `done/total`, the current step elapsed time, and the number of pending (`[ ]`) steps. Its progress bar uses the working colour for completed steps and the hint colour for remaining steps; empty plans show `0/0`. Timing starts when PLAN first observes `[~]`, not when the file was written.
+The PLAN border shows `done/total`, the current step elapsed time, and remaining steps (`total - done`). Previous, current, and next steps occupy separate body rows. Completed rows use the success color, the current row uses bold ink, and upcoming rows use the hint color. Its progress bar uses the working colour for completed steps and the hint colour for remaining steps; empty plans show `0/0`. Timing starts when PLAN first observes `[~]`, not when the file was written.
 
 DETAIL shows up to eight recent NOW actions, newest last, within the available height. Empty thinking events are omitted. PHASE and NOW share directory-wrapper stripping before command classification. Leading `cd <dir> &&` and `cd <dir>;` wrappers preserve the following command, including unspaced separators and quoted directories glued directly to the command. Fallbacks with `||` and dangling separators remain visible. Task prompts use the same path shortening.
 
 DETAIL NOW rows use `HH:MM:SS  verb  object` with muted timestamps, working-colour verbs, and ink-colour objects. `NO_COLOR` disables these colours and PLAN bar colours. Actions include read, search, edit, run, think, and write. Paths inside `AI_PROJECT` are relative; home paths use `~`, including bare `~user` and paths attached to short flags. Shell delimiters remain visible. Long rows are truncated by terminal cells. The worker `.log` files retain complete output; raw-log access is unchanged. If no timing ledger exists, log-derived actions use the log modification time.
+
+DETAIL phase chips use success, working, hint, and failure colors with matching glyphs. Durations use minutes and seconds above one minute. Idle workers show `—`; failed workers mark their last observed phase with `✗`. Selection uses a separate `▸` column.
+
+If Claude exits with a nonzero code, the run and pane become failed. The crash message shows the exit code, saved run directory, and running worker count. Inspect worker output before pressing Enter to close the session.
+
+### Away summaries and crash recovery (0.49.0)
+
+Team sessions require tmux 3.3 or later. Session-scoped `client-detached`,
+`client-attached`, and `client-session-changed` hooks track the last client leaving.
+Other clients can continue watching without creating an away interval.
+An indexed global `client-session-changed[7949]` fallback also handles switches
+into ordinary sessions, because tmux runs this hook in the destination context.
+It preserves other hook indices and operates only on registered team runs.
+
+The first reattach shows a summary only when an unseen answer, a failure, or a plan
+change occurred while away. An unchanged session stays silent regardless of elapsed time.
+Each appended task outcome is counted, including several completions from one worker.
+Press bare `u` inside the popup to jump DETAIL to the next unseen item.
+Any other key dismisses the popup. Existing prefix bindings remain unchanged.
+Small windows receive a status message instead. A visible crash screen takes precedence.
+
+The ephemeral `detach.json` stores the detach time, plan snapshot, and byte cursors
+for each task ledger. Reattach consumes it. `away-summary.txt` stores popup text;
+`detach.lock` serializes hook events. `away-popup` prevents DETAIL from acknowledging
+answers while the summary covers the screen. Existing run file formats remain unchanged.
+
+After a Claude crash, the session preserves its failed status and exposes helper panes.
+The screen shows the last error, saved run directory, and live helper count.
+Press `r` to start Claude fresh in the same run with the original flags.
+The recovery prompt directs Claude to `plan.md`, `verdicts.jsonl`, and unreported
+jobs through `ai-wait`. It does not use `--resume`.
+`claude.error` stores the last failure message; `claude.restarts` counts requested restarts.
+Another crash returns to the same recovery screen. Other keys leave it open.
+Press Enter to close the session. Exit connectors run once on Enter or a successful
+Claude exit, and never on `r`. Saved run files remain available after closing.

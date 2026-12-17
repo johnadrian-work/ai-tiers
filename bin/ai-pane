@@ -15,7 +15,7 @@ set -uo pipefail
 
 # Colours come from share/theme.sh (0.26.0), the same file ai-team reads: ink / muted / hint, the run colour only
 # for "working", status colours for ✓ ✗.
-# B is intentionally empty: no bold in a read-only panel — the border already says which pane is active.
+# Bold marks the current PLAN step and active DETAIL phase.
 BIN="$(dirname "$(readlink -f "$0")")"
 # Byte-oriented filtering: keep valid UTF-8, drop invalid bytes, C0/C1 and ESC sequences.
 clean() {
@@ -36,6 +36,7 @@ if [ "${1:-}" = "--phase" ]; then phase_of "${2:-}"; exit; fi
 . "$BIN/../share/theme.sh" || { echo "ai-pane: missing $BIN/../share/theme.sh (theme)" >&2; exit 1; }
 TXT=$(ansi "$T_INK"); MUTED=$(ansi "$T_MUTED"); HINT=$(ansi "$T_HINT"); RUN=$(ansi "$T_RUN")
 OK=$(ansi "$T_OK"); BAD=$(ansi "$T_BAD"); B=''; NC=$'\033[0m'
+BOLD=$'\033[1m'; [ -z "${NO_COLOR:-}" ] || BOLD=''
 ATT=$(ansi "$T_ATT")
 NC+=$TXT
 if [ -n "$T_GROUND" ]; then
@@ -95,7 +96,7 @@ if [ "${1:-}" = "--plan" ]; then
   run="${2:-}"; [ -d "$run" ] || { echo "usage: ai-pane --plan <run_dir>" >&2; exit 2; }
   f="$run/plan.md"
   draw_plan() {
-    local cols rows w line lbl
+    local cols rows w line lbl color
     local frame=()
     cols=$(num "$(size cols)" 80); rows=$(num "$(size lines)" 10)
     w=$((cols-6)); [ "$w" -ge 3 ] || w=3
@@ -109,7 +110,9 @@ if [ "${1:-}" = "--plan" ]; then
       if [[ "$line" =~ ^(━*)(─*)$ ]]; then
         printf '%s%s%s%s%s%s%s\033[K' "$separator" "$PAD" "$RUN" "${BASH_REMATCH[1]}" "$HINT" "${BASH_REMATCH[2]}" "$NC"
       else
-        printf '%s%s%s%s%s\033[K' "$separator" "$PAD" "$MUTED" "$line" "$NC"
+        color=$HINT
+        case "$line" in '✓ '*) color=$OK ;; '● '*) color="$TXT$BOLD" ;; esac
+        printf '%s%s%s%s%s\033[K' "$separator" "$PAD" "$color" "$line" "$NC"
       fi
       separator=$'\n'
     done
@@ -353,11 +356,15 @@ run="${1:-}"; agent="${2:-codex}"; color="${3:-$T_MUTED}"
 [[ "$color" =~ ^#[[:xdigit:]]{6}$ ]] || color="$T_MUTED"
 ACC=$(ansi "$color")
 
-render_md() {  # <file> <width>: word-wrapped markdown, links shown as their text, colour via batcat
-  cat "$1" 2>/dev/null | clean | sed -E 's/\[([^]]+)\]\([^)]+\)/\1/g; s/\*\*//g' | fold -s -w "$2" |
-    if command -v batcat >/dev/null && [ -z "${NO_COLOR:-}" ]; then
-      batcat -l md --style=plain --color=always --paging=never --wrap=never
-    else cat; fi
+render_md() {  # <file> <width>: render Markdown with the shared theme; retain a plain fallback.
+  [ -r "$1" ] || return 0
+  local rendered
+  if rendered=$(clean < "$1" | python3 -I "$BIN/../share/md-render.py" "$2" \
+      "$T_INK" "$T_ACC" "$T_MUTED" "$T_HINT" "$T_GROUND" 2>/dev/null); then
+    printf '%s\n' "$rendered"
+  else
+    clean < "$1" | fold -s -w "$2"
+  fi
 }
 
 # codex logs every tool call as "exec\n<command>\n succeeded|failed …": one line per call.
@@ -461,6 +468,13 @@ draw_detail() {  # the followed agent: border label + colour, 1-2 lines of the t
       for phase_line in "${phase_lines[@]}"; do
         if [[ "$phase_line" =~ ^([0-9:-]{8})[[:space:]]{2}([a-z]+)(.*)$ ]]; then
           printf '%s%s  %s%s%s%s%s\n' "$MUTED" "${BASH_REMATCH[1]}" "$RUN" "${BASH_REMATCH[2]}" "$TXT" "${BASH_REMATCH[3]}" "$NC"
+        elif [[ "$phase_line" = [✓●○✗]* ]]; then
+          phase_line=${phase_line//✓/$OK✓}
+          phase_line=${phase_line//●/$RUN$BOLD●}
+          phase_line=${phase_line//○/$HINT○}
+          phase_line=${phase_line//✗/$BAD✗}
+          phase_line=${phase_line// · /$NC · }
+          printf '%s%s\n' "$phase_line" "$NC"
         else
           printf '%s\n' "$phase_line"
         fi
@@ -491,9 +505,11 @@ draw_detail() {  # the followed agent: border label + colour, 1-2 lines of the t
   # A completion is acknowledged only after this snapshot was drawn on DETAIL's terminal.
   if [ -t 1 ] && [ "$visible" = 1 ] && [ "${UNSEEN[$a]}" = 1 ] && [[ "${TASK[$a]}" =~ ^[0-9]+$ ]] && [[ "${END[$a]}" =~ ^[0-9]+[.][0-9]{9}$ ]]; then
     local seen_tmp
-    seen_tmp=$(mktemp "$run/.seen.XXXXXX") && {
-      printf '%s\n' "${END[$a]}" > "$seen_tmp" && mv -f -- "$seen_tmp" "$run/$a.${TASK[$a]}.seen"
-    }
+    if ! { seen_tmp=$(mktemp "$run/.seen.XXXXXX") &&
+      printf '%s\n' "${END[$a]}" > "$seen_tmp" && mv -f -- "$seen_tmp" "$run/$a.${TASK[$a]}.seen"; }; then
+      [ -z "$seen_tmp" ] || rm -f -- "$seen_tmp"
+      sig=""
+    fi
   fi
 }
 
@@ -507,7 +523,7 @@ while :; do
     visibility=$(tmux display-message -p -t "${TMUX_PANE:-}" '#{session_attached} #{window_active} #{window_zoomed_flag} #{pane_active}' 2>/dev/null)
     visible=0
     read -r attached active zoomed pane_active <<< "$visibility"
-    if [[ "$attached" =~ ^[0-9]+$ ]] && [ "$attached" -gt 0 ] && [ "$active" = 1 ] && { [ "$zoomed" = 0 ] || [ "$pane_active" = 1 ]; }; then visible=1; fi
+    if [[ "$attached" =~ ^[0-9]+$ ]] && [ "$attached" -gt 0 ] && [ "$active" = 1 ] && [ ! -e "$run/detach.json" ] && [ ! -e "$run/away-popup" ] && { [ "$zoomed" = 0 ] || [ "$pane_active" = 1 ]; }; then visible=1; fi
     load_team; focus; agent=$followed
     if [ -z "$agent" ]; then   # team.env empty or unreadable: nothing to follow, nothing to index
       [ "$sig" = none ] || { printf '\033[H\033[J  %s○ no team in %s%s' "$MUTED" "$run/team.env" "$NC"; sig=none; }

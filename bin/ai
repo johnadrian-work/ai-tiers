@@ -92,26 +92,6 @@ install_session_trap() {
   trap : INT TERM
 }
 
-# --- ANSI palette ---
-NC='\033[0m'
-BOLD='\033[1m'
-DIM='\033[2m'
-WHITE='\033[1;37m'
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-CYAN='\033[0;36m'
-YELLOW='\033[1;33m'
-MAGENTA='\033[0;35m'
-ORANGE='\033[38;5;208m'
-PURPLE='\033[38;5;141m'
-BLUE='\033[38;5;39m'
-INDIGO='\033[38;5;33m'
-MISTRAL='\033[38;5;202m' # mistral orange — coding tier
-CODEX='\033[38;5;36m'   # openai teal — native subscription CLI
-QWENCODE='\033[38;5;99m' # qwen violet — native CLI on local server
-BANNER='\033[38;5;87m'  # bright cyan
-RULE='\033[38;5;240m'   # dim grey
-
 # --- Status probes ---
 check_claude()   { command -v claude   >/dev/null && echo "installed" || echo "MISSING"; }
 check_opencode() { command -v opencode >/dev/null && echo "OK" || echo "MISSING"; }
@@ -332,6 +312,26 @@ EOF
   "") ;;   # bare `ai` → interactive menu below
   *) printf "ai: unknown argument '%s' — see ai --help\n" "$1" >&2; exit 2 ;;
 esac
+
+# The solo menu uses the same semantic slots as team screens.
+menu_no_color=${NO_COLOR:-}
+theme_file="$(dirname "$(readlink -f "$0")")/../share/theme.sh"
+# shellcheck source=../share/theme.sh
+if ! { [ -r "$theme_file" ] && . "$theme_file" 2>/dev/null && [ -n "${T_INK:-}" ]; }; then
+  menu_no_color=1
+  ansi() { :; }
+fi
+NC=$'\033[0m'; BOLD=$'\033[1m'
+WHITE=$(ansi "$T_INK"); DIM=$(ansi "$T_HINT"); RULE=$(ansi "$T_HINT")
+RED=$(ansi "$T_BAD"); GREEN=$(ansi "$T_OK"); YELLOW=$(ansi "$T_ATT")
+CYAN=$(ansi "$T_ACC"); BANNER=$CYAN; BLUE=$CYAN; INDIGO=$CYAN
+ORANGE=$(ansi "$T_CODEX"); MISTRAL=$ORANGE; CODEX=$ORANGE
+PURPLE=$(ansi "$T_QWEN"); MAGENTA=$PURPLE; QWENCODE=$PURPLE
+if [ -n "$menu_no_color" ]; then
+  NC=''; BOLD=''; WHITE=''; DIM=''; RULE=''; RED=''; GREEN=''; YELLOW=''
+  CYAN=''; BANNER=''; BLUE=''; INDIGO=''; ORANGE=''; MISTRAL=''; CODEX=''
+  PURPLE=''; MAGENTA=''; QWENCODE=''
+fi
 
 # --- Interactive menu (bare `ai`; every other argument was handled or rejected above) ---
 # Project first (cd into it), then the tier menu launches the agent there.

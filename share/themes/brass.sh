@@ -1,8 +1,8 @@
 # The brass palette. Loaded by share/theme.sh.
 T_BAR="#152227"      # surface
 T_SUNKEN="#1C2D33"   # surfaceRaised
-T_INK="#EEF2F0"      # text
-T_INK2="#EEF2F0"     # text (brass has no step between text and textMuted)
+T_INK="#DDE4E0"      # text
+T_INK2="#DDE4E0"     # text (brass has no step between text and textMuted)
 T_MUTED="#9AADB3"    # textMuted
 T_HINT="#8C9FA5"     # textSubtle
 T_RULE="#263A42"     # border

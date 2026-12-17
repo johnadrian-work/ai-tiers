@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.49.0 — 2026-12-17
+
+- Add isolated Docker verification from workflow steps with apt and Cargo caches and runner regression tests.
+
+- Show a reattach summary only for unseen answers, failures, or plan changes while away.
+- Count every appended task completion using detach cursors, including session switches.
+- Use `u` in the summary to jump DETAIL to the next unseen worker.
+- Restart crashed Claude with `r` in the same run and recover from durable team state.
+- Run exit connectors only when the session closes, never during a restart.
+- Require tmux 3.3 or later before creating a team session.
+- Rollback: restore version 0.48.0 to remove summaries and restart support; saved run ledgers remain compatible.
+
+## 0.48.0 — 2026-12-17
+
+- Keep previous, current, and next PLAN steps visible, with state colors and accurate remaining counts.
+- Preserve worker state glyphs beside selection markers; show idle phases as a dash and failed phases with a cross.
+- Color DETAIL phase chips and format durations in minutes and seconds without stranding a final chip.
+- Persist orchestrator crashes as failed and show the exit code, saved run, running workers, and close action.
+- Make focus fill the window with CLAUDE; use `prefix t` to restore the side panes.
+- Synchronize focus with native zoom, preserve other pane zooms, and reveal TEAM and DETAIL after focused crashes.
+- Keep the current PLAN step visible in one row and allow nine-row layouts.
+- Use singular worker counts and reset crash message styling; preserve `NO_COLOR`.
+- Reflow panes after resizing focused CLAUDE and using native unzoom; remove the redundant initial focused layout call.
+- Reset terminal styling after the crash close prompt and isolate git-guard fixtures from watchdog logs.
+- Align contributor Python checks with CI and run pane-content checks in both CI workflows. Wait for complete frames instead of a fixed capture delay.
+- Rollback: revert the 0.48.0 patch. Existing run files require no migration.
+
+## 0.47.0 — 2026-12-17
+
+- Render DETAIL Markdown with theme colors, readable headings, muted code, bullets, and preserved link URLs.
+- Raise emerald and cobalt hint contrast, soften cobalt and brass body ink, and preserve the default terminal background.
+- Use shared theme slots in the solo launcher and honor `NO_COLOR`.
+- Preserve legacy and custom skin colors without changing child `NO_COLOR`; tolerate missing themes and completed Markdown files.
+- Preserve tabs, single-line code spans, and code inside emphasis and links in DETAIL; match fenced code delimiters by character and length.
+- Add luminance and contrast checks, renderer regressions, and four-skin render captures.
+- Correct the DETAIL renderer documentation and add Markdown renderer and theme contrast checks to Forgejo CI.
+- Rollback: revert the 0.47.0 patch. Run files and pane layouts do not change.
+
 ## 0.46.1 — 2026-12-13
 
 - Remove qwen from review and verification: the orchestrator prompt names codex, agy, or a Claude worker as reviewers, and the qwen profile lists review as unsuitable (precision 47%, n=58 claims).

@@ -18,6 +18,94 @@ spec.loader.exec_module(phases)
 
 
 class Phases(unittest.TestCase):
+    def test_crash_message_counts_and_color_reset(self):
+        for count in (0, 1, 2):
+            for no_color in ('', '1'):
+                with tempfile.TemporaryDirectory() as tmp:
+                    run = Path(tmp)
+                    binary = run/'bin'
+                    binary.mkdir()
+                    (binary/'tmux').write_text('#!/bin/sh\ncase "$*" in *pane_width*) echo 120;; *window_zoomed_flag*) echo 0;; esac\n')
+                    (binary/'tmux').chmod(0o755)
+                    for i in range(count):
+                        (run/f'w{i}.status').write_text('running')
+                    (run/'claude.error').write_text('API error: overloaded')
+                    env = dict(os.environ, PATH=str(binary)+':'+os.environ['PATH'],
+                               TMUX_PANE='%1', NO_COLOR=no_color)
+                    result = subprocess.run(['bash', ROOT/'share/crash-screen.sh', run, '3'],
+                                            input='\n', env=env, text=True, capture_output=True, check=True).stdout
+                    self.assertIn(f"{count} {'helper' if count == 1 else 'helpers'} still running", result)
+                    self.assertIn('Enter close session    r restart', result)
+                    self.assertIn('API error: overloaded', result)
+                    if no_color:
+                        self.assertNotIn('\x1b', result)
+                    else:
+                        ink = subprocess.check_output(['bash', '-c', '. "$1"; ansi "$T_INK"',
+                                                       '_', str(ROOT/'share/theme.sh')], text=True)
+                        self.assertIn('rc=3\x1b[0m\n'+ink+'API error: overloaded', result)
+
+    def test_stop_failure_and_crash_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            binary = run / 'bin'
+            binary.mkdir()
+            (binary / 'tmux').write_text('#!/bin/sh\ncase "$*" in *pane_width*) echo 120;; *window_zoomed_flag*) echo 1:0;; *capture-pane*) echo "captured failure";; *resize-pane*) exit 99;; esac\n')
+            (binary / 'tmux').chmod(0o755)
+            env = dict(os.environ, PATH=str(binary)+':'+os.environ['PATH'],
+                       TMUX_PANE='%1', AI_RUN=str(run), NO_COLOR='1')
+            for payload, expected in (({'error': None, 'message': 'rate limit'}, 'rate limit'), ({'error': '   '}, ''), ({}, ''), ([], '')):
+                subprocess.run([ROOT/'bin/ai-claude-state', 'StopFailure'], input=json.dumps(payload),
+                               text=True, env=env, check=True, capture_output=True)
+                self.assertEqual((run/'claude.error').read_text(), expected+'\n')
+            (run/'jobs/codex.1').mkdir(parents=True)
+            (run/'codex.status').write_text('running')
+            (run/'agy.status').write_text('stalled')
+            result = subprocess.run(['bash', ROOT/'share/crash-screen.sh', run, '3'],
+                                    input='R', env=env, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 10)
+            self.assertIn('2 helpers still running', result.stdout)
+            self.assertIn('captured failure', result.stdout)
+            self.assertEqual((run/'claude.restarts').read_text(), '1\n')
+            self.assertEqual((run/'claude.status').read_text(), 'running\n')
+            # Keep stdin open after the arrow so EOF cannot masquerade as Enter.
+            process = subprocess.Popen(['bash', ROOT/'share/crash-screen.sh', run, '3'],
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       text=True, env=env)
+            process.stdin.write('\x1b[A')
+            process.stdin.flush()
+            time.sleep(.15)
+            self.assertIsNone(process.poll())
+            output, error = process.communicate('\n', timeout=5)
+            self.assertEqual(process.returncode, 0, error)
+            self.assertNotIn('\x1b', output)
+
+    def test_crash_preserves_sibling_zoom(self):
+        import uuid
+        socket = 'crash-test-' + uuid.uuid4().hex
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            def tm(*args):
+                return subprocess.check_output(['tmux', '-L', socket, *args], text=True).strip()
+            try:
+                pane = tm('new-session', '-d', '-P', '-F', '#{pane_id}', '-s', 'crash')
+                sibling = tm('split-window', '-P', '-F', '#{pane_id}', '-t', pane)
+                tm('resize-pane', '-Z', '-t', sibling)
+                env = dict(os.environ, TMUX=tm('display', '-p', '#{socket_path}')+',0,0', TMUX_PANE=pane)
+                subprocess.run(['bash', ROOT/'share/crash-screen.sh', run, '3'],
+                               input='\n', text=True, capture_output=True, env=env, check=True)
+                self.assertEqual(tm('display', '-p', '-t', sibling, '#{window_zoomed_flag}:#{pane_active}'), '1:1')
+            finally:
+                subprocess.run(['tmux', '-L', socket, 'kill-server'], capture_output=True)
+
+    def test_one_row_plan_shows_current_step(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp)/'plan.md').write_text('- [x] Previous\n- [~] Current\n- [ ] Next\n')
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                phases.plan_frame(tmp, 80, 1, 'classic')
+            self.assertIn('● Current ← now', out.getvalue())
+            self.assertNotIn('Previous', out.getvalue())
+
     def test_classification(self):
         for line, expected in (
             ('/bin/bash -lc "cat README.md" in /repo', 'reading'),
@@ -113,8 +201,42 @@ class Phases(unittest.TestCase):
                 out = subprocess.check_output(['python3', '-I', str(ROOT/'share/phases.py'),
                     'frame', tmp, 'codex', state, '0', '0', '49', '20'], text=True).splitlines()
                 self.assertEqual(out[0], count)
-                self.assertIn('● ' + ('reading' if state == 'running' else 'queued'), '\n'.join(out[1:]))
+                self.assertIn('—' if state == 'idle' else '● ' + ('reading' if state == 'running' else 'queued'), '\n'.join(out[1:]))
                 if state != 'running': self.assertNotIn('old', '\n'.join(out))
+
+    def test_failed_phase_and_duration_chips(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/'codex.cur').write_text('1 1 0')
+            (root/'codex.log').write_text('exec\ncat README.md\n')
+            (root/'codex.status').write_text('failed')
+            (root/'codex.phases').write_text(json.dumps(dict(task='1', time=100, phase='reading')))
+            os.utime(root/'codex.status', (243, 243))
+            for height in (8, 20):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    phases.detail(tmp, 'codex', 'failed', '0', '0', '89', str(height))
+                self.assertIn('✗ reading 2m23s', out.getvalue())
+                self.assertNotIn('●', out.getvalue())
+                self.assertNotIn('143s', out.getvalue())
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                phases.detail(tmp, 'codex', 'running', '0', '0', '89', '20')
+            strip = out.getvalue().split('NOW')[0].strip().splitlines()
+            self.assertTrue(all(' · ' in row for row in strip), strip)
+            (root/'codex.phases').unlink()
+            self.assertEqual(phases.current(tmp, 'codex', 'failed'), 'reading')
+            self.assertEqual(phases.current(tmp, 'codex', 'idle'), '—')
+
+    def test_selection_preserves_state_glyph(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for rows in ('1', '8'):
+                for state, glyph in [('running', '●'), ('stalled', '!'), ('queued', '…'), ('idle', '○'), ('done', '✓'), ('failed', '✗')]:
+                    args = ['python3', '-I', str(ROOT/'share/team-render.py'), tmp,
+                            '100', rows, '100', 'codex', '', '0'] + ['']*6
+                    row = ['codex', state, '1', '90', '95', '0', 'review', '-', '0', 'reading']
+                    out = subprocess.check_output(args, input='\t'.join(row)+'\n', text=True)
+                    self.assertIn('▸ ' + glyph + ' codex', out)
 
     def test_real_agy_fixture(self):
         with tempfile.TemporaryDirectory() as tmp:

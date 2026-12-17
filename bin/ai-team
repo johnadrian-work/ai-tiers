@@ -57,6 +57,12 @@ clean="${name//[[:cntrl:]]/-}"
 NC='\033[0m'; DIM='\033[2m'; BOLD='\033[1m'; CYAN='\033[0;36m'; RED='\033[0;31m'; GREEN='\033[0;32m'
 
 command -v tmux >/dev/null || { echo "ai-team: tmux missing (sudo apt install tmux)" >&2; exit 1; }
+tmux_version=$(tmux -V)
+if [[ ! "$tmux_version" =~ ^tmux\ (next-)?([0-9]+)\.([0-9]+) ]] ||
+   (( 10#${BASH_REMATCH[2]} < 3 || (10#${BASH_REMATCH[2]} == 3 && 10#${BASH_REMATCH[3]} < 3) )); then
+  echo "ai-team: tmux >= 3.3 required (found $tmux_version)" >&2
+  exit 1
+fi
 command -v claude >/dev/null || { echo "ai-team: claude missing" >&2; exit 1; }
 
 # --- 1. workers + why one is unusable right now (local probes, instant) ---
@@ -355,18 +361,22 @@ $(for key in AI_MEMORY_ENABLED AI_MEMORY_COMMAND QWEN_LOCAL_URL QWEN_LOCAL_MODEL
 done)
 export XDG_CONFIG_HOME=$(q "${XDG_CONFIG_HOME:-$HOME/.config}")
 export AI_CLAUDE_WORKERS=$(q "${AI_CLAUDE_WORKERS:-0}") AI_RUN=$(q "$run") AI_PROJECT=$(q "$project") PATH=$(q "$BIN"):"\$PATH"
+prompt="Read the TEAM mode brief and start with the plan."
+while :; do
 # prompt FIRST: --add-dir / --allowedTools are variadic and would swallow it
-claude "Read the TEAM mode brief and start with the plan." \\
+claude "\$prompt" \\
   -n $(q "team · $name") \\
   --append-system-prompt-file $(q "$run/orchestrator.md") \\
   --settings $(q "$run/hooks.json") \\
   --add-dir $(q "$run") --allowedTools "Bash(ai-task:*)" "Bash(ai-wait:*)" "Bash(ai-verdict:*)"
 rc=\$?
-# Optional connectors never change the orchestrator's result.
+[ "\$rc" -ne 0 ] || break
+bash $(q "$BIN/../share/crash-screen.sh") $(q "$run") "\$rc"
+[ "\$?" -eq 10 ] || break
+prompt="You were restarted after a crash. Read plan.md, verdicts.jsonl, and brief.md in \$AI_RUN. Inspect worker statuses and collect active or unreported jobs through ai-wait before continuing."
+done
+# Connectors run once, only when this session closes.
 python3 -I $(q "$BIN/../share/connectors.py") $(q "$run") $(q "$name")
-# claude exited → the team is done: close worker panes and the session.
-# A crash (rc != 0) keeps the panes until Enter, so the user can read the error and what the helpers did.
-[ "\$rc" -ne 0 ] && { printf '\\nclaude exited with rc=%s — Enter closes the team session: ' "\$rc"; read -r _; }
 tmux kill-session -t $(q "$sess")
 EOF
 chmod +x "$run/orchestrator.sh"
@@ -391,7 +401,7 @@ main=$(tmux new-session -d -e "AI_THEME=$AI_THEME" -e "AI_LAYOUT=$AI_LAYOUT" -P 
 [ -n "$main" ] || { echo "ai-team: tmux could not start session $sess (run: $run)" >&2; exit 1; }
 tmux set -p -t "$main" @label "CLAUDE · orchestrator"
 tmux set -p -t "$main" @color "$T_ACC"
-tmux set -p -t "$main" @st running
+tmux if-shell -F -t "$main" '#{==:#{@st},}' "set-option -p -t $main @st running"
 echo "$main" > "$run/claude.pane"   # ai-claude-state updates @st on this pane
 
 # Classic keeps a single truncated brief line; other presets wrap the full-width band.
@@ -498,6 +508,13 @@ tmux select-layout -t "$main" main-vertical
 # undid the one for the new height. Serialized, the last run reads the final height.
 exec 9> "$(dirname "$0")/layout.lock"; flock 9
 pending="$(dirname "$0")/layout.pending"
+if [ "$(tmux show -wqv -t "$main" @team_layout_focus)" = 1 ]; then
+  if [ "$(tmux display -p -t "$main" '#{window_zoomed_flag}:#{pane_active}')" = 1:1 ]; then
+    touch "$pending"
+    exit 0
+  fi
+  tmux set -w -t "$main" @team_layout_focus 0
+fi
 if [ "$(tmux display -p -t "$main" '#{window_zoomed_flag}')" = 1 ]; then
   touch "$pending"
   exit 1
@@ -510,23 +527,21 @@ take() {
   local c=$(( $3 - dh )) m=$(( $1 - $2 )); [ "$c" -gt "$m" ] && c=$m; [ "$c" -gt 0 ] && echo "$c" || echo 0; }
 bh=1; ph=4
 if [ "$preset" != classic ] && [ "$H" -ge 35 ]; then bh=3; fi
-if [ "$preset" != classic ] && [ "$H" -lt 35 ]; then ph=2; fi
-if [ "$(tmux show -wqv -t "$main" @team_layout_focus)" = 1 ]; then focus=1; else focus=0; fi
-action_rows=0
+if [ "$preset" != classic ] && [ "$H" -lt 35 ]; then ph=3; fi
 lh=$((n+1)); lmin=$((lh < 3 ? lh : 3))
-case "$(cat "$(dirname "$0")/claude.status" 2>/dev/null)" in waiting|permission) action_rows=2; lh=$((lh+2)); lmin=$((lmin+2));; esac
-[ "$focus" = 0 ] || lh=$((1+action_rows))
+case "$(cat "$(dirname "$0")/claude.status" 2>/dev/null)" in waiting|permission) lh=$((lh+2)); lmin=$((lmin+2));; esac
 dh=$(( H - 4 - bh - ph - lh ))
-c=$(take "$ph" 2 6); ph=$((ph-c)); dh=$((dh+c))
+c=$(take "$ph" 3 6); ph=$((ph-c)); dh=$((dh+c))
 c=$(take "$lh" "$lmin" 6); lh=$((lh-c)); dh=$((dh+c))
 # Below the useful TEAM minimum, keep every pane positive.
 while [ "$dh" -lt 1 ] && [ "$lh" -gt 1 ]; do lh=$((lh-1)); dh=$((dh+1)); done
+while [ "$dh" -lt 1 ] && [ "$ph" -gt 1 ]; do ph=$((ph-1)); dh=$((dh+1)); done
 [ "$dh" -gt 0 ] || exit 1
 # Describe the whole tree: adjacent resize-pane calls redistribute space into BRIEF.
 # Top cell includes the window's top border; lower labels occupy split separators.
 W=$(tmux display -p -t "$bp" '#{window_width}')
 L=$((W * 55 / 100)); R=$((W-L-1))
-layout=$(python3 -I - "$W" "$H" "$L" "$R" "$main" "$lp" "$dp" "$pp" "$bp" "$lh" "$dh" "$ph" "$bh" "$preset" "$focus" <<'GEOMETRY'
+layout=$(python3 -I - "$W" "$H" "$L" "$R" "$main" "$lp" "$dp" "$pp" "$bp" "$lh" "$dh" "$ph" "$bh" "$preset" <<'GEOMETRY'
 import sys
 w,h,l,r=map(int,sys.argv[1:5])
 ids=[s.lstrip('%') for s in sys.argv[5:10]]
@@ -565,8 +580,9 @@ LAYOUT
 chmod +x "$run/layout.sh"
 "$run/layout.sh"
 if [ "$AI_LAYOUT" = focus ]; then
+  tmux select-pane -t "$main"
+  tmux resize-pane -Z -t "$main"
   tmux set -w -t "$main" @team_layout_focus 1
-  "$run/layout.sh"
 fi
 # y is unused by tmux's default prefix table. Empty response releases the pin. "%%%" = the answer with its
 # quotes escaped, inside double quotes: with '%%' an apostrophe typed at the prompt ended the string and the
@@ -589,13 +605,18 @@ tmux set -w -t "$main" @team_brief "$(q "$run/brief-popup.sh")"
   echo '#!/bin/bash'
   printf 'main=%q; layout_script=%q\n' "$main" "$run/layout.sh"
   cat <<'TOGGLE'
-if [ "$(tmux display -p -t "$main" '#{window_zoomed_flag}')" = 1 ]; then exit 0; fi
-if [ "$(tmux show -wqv -t "$main" @team_layout_focus)" = 1 ]; then
+exec 9> "$(dirname "$0")/layout.lock"; flock 9
+if [ "$(tmux display -p -t "$main" '#{window_zoomed_flag}:#{pane_active}')" = 1:1 ]; then
+  tmux resize-pane -Z -t "$main"
   tmux set -w -t "$main" @team_layout_focus 0
+  flock -u 9
   "$layout_script"
 else
+  tmux set -w -t "$main" @team_layout_focus 0
+  [ "$(tmux display -p -t "$main" '#{window_zoomed_flag}')" != 1 ] || exit 0
+  tmux select-pane -t "$main"
+  tmux resize-pane -Z -t "$main"
   tmux set -w -t "$main" @team_layout_focus 1
-  "$layout_script"
 fi
 TOGGLE
 } > "$run/focus.sh"
@@ -620,6 +641,18 @@ done
 # run-shell expands tmux formats before the shell sees the command: `#` in the path is doubled
 hook="run-shell $(q "$(q "$run/layout.sh")")"
 tmux set-hook -t "$sess" window-resized "${hook//#/##}"
+tmux set -t "$sess" @team_run "$run"
+if [ -z "${NO_COLOR:-}" ]; then
+  tmux set -t "$sess" popup-style "bg=$T_BAR,fg=$T_INK"
+  tmux set -t "$sess" popup-border-style "fg=$T_ACC"
+fi
+state_hook="run-shell -b $(q "python3 -I $(q "$BIN/../share/session-state.py") event")"
+for event in client-detached client-attached client-session-changed; do
+  tmux set-hook -t "$sess" "$event" "${state_hook//#/##}"
+done
+# Session changes run in the destination context. A non-team destination needs
+# this indexed fallback; session-local hooks take precedence inside a team.
+tmux set-hook -g 'client-session-changed[7949]' "${state_hook//#/##}"
 
 # "waiting" / "permission" have their own colour (0.26.0): until now they shared it with "working",
 # and a team waiting for the user looked like a team at work
@@ -658,8 +691,6 @@ tmux set -t "$sess" visual-bell off
 tmux set -w -t "$main" monitor-bell on
 # drawers (zen-term idea): a tool floats over the layout instead of taking a pane. tmux key tables are
 # server-wide, so these two prefix keys exist in every session; both are unbound in a default tmux.
-tmux set -t "$sess" popup-style "bg=$T_BAR,fg=$T_INK"
-tmux set -t "$sess" popup-border-style "fg=$T_RULE2"
 tmux set -t "$sess" popup-border-lines single
 tmux bind-key g display-popup -E -w 90% -h 85% -d '#{pane_current_path}' -T ' git · q close ' \
   'if command -v lazygit >/dev/null; then lazygit; else git status -sb; printf "\nlazygit missing (install from github.com/jesseduffield/lazygit into ~/.local/bin) — Enter closes: "; read -r _; fi'

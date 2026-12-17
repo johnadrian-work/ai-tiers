@@ -49,6 +49,79 @@ class PaneContent(unittest.TestCase):
             self.assertTrue(now[0].endswith('…'))
             self.assertTrue(all(sum(2 if ord(c) > 0x3000 and c != '…' else 1 for c in row) <= 24 for row in now))
 
+    def test_plan_neighbors_and_remaining_count(self):
+        import contextlib
+        import io
+        with tempfile.TemporaryDirectory() as directory:
+            plan = Path(directory)/'plan.md'
+            for current in range(6):
+                plan.write_text(''.join(f'- [{"x" if i < current else "~" if i == current else " "}] Step {i}\n' for i in range(6)))
+                for layout in ('classic', 'plan-top', 'focus'):
+                    for rows in (3, 4):
+                        out = io.StringIO()
+                        with contextlib.redirect_stdout(out):
+                            phases.plan_frame(directory, 89, rows, layout)
+                        header, *body = out.getvalue().splitlines()
+                        self.assertIn(f'~{6-current} left', header)
+                        self.assertNotIn('PLAN', '\n'.join(body))
+                        self.assertIn(f'● Step {current} ← now', body)
+                        if current: self.assertIn(f'✓ Step {current-1}', body)
+                        if current < 5: self.assertIn(f'○ Step {current+1}', body)
+                        self.assertLessEqual(len(body), rows)
+
+    def test_state_colors_in_real_panes(self):
+        import os
+        import time
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root/'team.env').write_text('codex=review\n')
+            (root/'plan.md').write_text('- [x] Previous\n- [~] Current\n- [ ] Next\n')
+            (root/'codex.cur').write_text(f'1 {int(time.time())-143} 0\n')
+            (root/'codex.log').write_text('exec\ncat README.md\n')
+            (root/'codex.phases').write_text(json.dumps(dict(task='1', phase='reading', time=time.time()-143)))
+            env = dict(os.environ, HOME=directory, XDG_CONFIG_HOME=directory+'/config',
+                       COLUMNS='93', LINES='20', AI_THEME='emerald', AI_LAYOUT='plan-top')
+            for key in ('NO_COLOR', 'TMUX', 'TMUX_PANE'): env.pop(key, None)
+            colors = subprocess.check_output(['bash', '-c',
+                '. "$1/share/theme.sh"; for slot in "$T_OK" "$T_RUN" "$T_HINT" "$T_BAD" "$T_INK"; do ansi "$slot"; printf "\\n"; done',
+                'bash', str(ROOT)], env=env, text=True).splitlines()
+            ok, run, hint, bad, ink = colors
+            def capture(mode):
+                import selectors
+                import signal
+                marker = b'prefix z zoom' if mode == '--detail' else b'\x1b[J'
+                process = subprocess.Popen([str(ROOT/'bin/ai-pane'), mode, directory],
+                                           env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                           start_new_session=True)
+                output = bytearray()
+                try:
+                    with selectors.DefaultSelector() as selector:
+                        selector.register(process.stdout, selectors.EVENT_READ)
+                        deadline = time.monotonic() + 10
+                        while marker not in output and time.monotonic() < deadline:
+                            for key, _ in selector.select(0.05):
+                                output.extend(os.read(key.fd, 65536))
+                            if process.poll() is not None:
+                                break
+                    self.assertIn(marker, output, 'The pane must draw a complete frame.')
+                    return output.decode()
+                finally:
+                    os.killpg(process.pid, signal.SIGTERM)
+                    process.communicate()
+            plan = capture('--plan')
+            for token in (ok+'✓ Previous', ink+'\x1b[1m● Current', hint+'○ Next'):
+                self.assertIn(token, plan)
+            for state, token in [('running', run+'\x1b[1m● reading'), ('failed', bad+'✗ reading')]:
+                (root/'codex.status').write_text(state)
+                detail = capture('--detail')
+                self.assertIn(token, detail)
+                self.assertIn(ok+'✓ queued', detail)
+                self.assertIn(hint+'○ searching', detail)
+            env['NO_COLOR'] = '1'
+            plain = capture('--detail')
+            self.assertNotIn('\x1b[38;', plain)
+            self.assertNotIn('\x1b[1m', plain)
+
     def test_paths(self):
         for path, expected in (
             ('/project/src/a.py', 'src/a.py'),
@@ -163,8 +236,8 @@ class PaneContent(unittest.TestCase):
                 self.assertEqual(len(rendered), rows)
                 self.assertIn('active step', '\n'.join(rendered))
                 if rows == 2:
-                    self.assertIn('~1 left', rendered[0])
-                    self.assertIn('← now', rendered[0])
+                    self.assertIn('~2 left', output.getvalue().splitlines()[0])
+                    self.assertIn('← now', '\n'.join(rendered))
             tools = root/'bin'
             tools.mkdir()
             wrapper = tools/'python3'

@@ -1,6 +1,6 @@
 # `ai-tiers` — Architecture and Design Decisions
 
-> Version: **0.44.2** · Source of truth: `bin/`, `share/`, and `tools/aix/`. If this document and the code disagree, the code is authoritative.
+> Version: **0.47.0** · Source of truth: `bin/`, `share/`, and `tools/aix/`. If this document and the code disagree, the code is authoritative.
 
 ---
 
@@ -182,7 +182,7 @@ Run with `--mode plan` and `--approval-mode plan` respectively (plus `env -i`). 
 All suites run without network access or live model calls:
 
 - `shellcheck -S warning` across `bin/`, `share/config.sh`, `install.sh`, `scripts/check-public-tree.sh`, and `tests/*.sh`
-- `python3 -m py_compile` plus `tests/test-codex-sandbox.py --unit-only`, `tests/test-config.py`, `tests/test-setup.py`
+- `python3 -m py_compile` plus `tests/test-codex-sandbox.py --unit-only`, `tests/test-config.py`, `tests/test-setup.py`, `tests/test-md-render.py`, `tests/test-theme-contrast.py`, `tests/test-pane-redraw.py`
 - `tests/test-ai.sh`, `tests/test-team.sh` (includes `test-security.py` and `test-attention.py`), `tests/test-layout.sh`, `tests/test-presets.sh`, `tests/test-public-tree.sh`
 - `(cd tools/aix && cargo test && cargo build)` and `python3 -I tests/test-audit.py`
 - `scripts/check-public-tree.sh` (public-tree hygiene gate)
@@ -205,3 +205,26 @@ All suites run without network access or live model calls:
 - [docs/CONFIG.md](CONFIG.md) — `config.toml` schema, environment variables, memory connector, and hooks
 - [docs/TEAM_MODE.md](TEAM_MODE.md) — complete team workflow, layout presets, phases, and isolation limits
 - [AGENTS.md](../AGENTS.md) — contributor and AI-agent rules
+
+DETAIL Markdown uses `share/md-render.py` with colors supplied by `share/theme.sh`.
+Headings omit markers; code uses muted text, and links retain their URLs.
+Code fences close only with the same delimiter character and at least the opening length.
+If Python fails, DETAIL falls back to plain wrapped text. `NO_COLOR` disables styling.
+The solo launcher loads theme slots only for the interactive menu and does not paint a background.
+Legacy aliases and custom skins use the same loader; unavailable palettes disable menu styling without changing child `NO_COLOR`.
+Emerald inherits the terminal background.
+Contrast checks use black for the inherited background; custom terminal backgrounds can change contrast.
+Run `python3 -I tests/test-theme-contrast.py` to check normal text on all three skin surfaces.
+
+## Local workflow verification
+
+Run `scripts/ci-local.sh` with Docker and Python 3 installed on the host.
+The runner derives commands and packages from `.github/workflows/verify.yml` and uses `ubuntu:26.04`.
+It rejects workflow syntax outside its supported schema instead of ignoring execution settings.
+It copies tracked, modified, ignored, and untracked files without changing the host tree.
+Git metadata is excluded; the container creates an independent repository from the snapshot, including for Git worktrees.
+The workflow runs shell suites as the non-root `ci` user. A failed step stops execution and prints its name and exit code.
+Named volumes `ai-tiers-ci-apt` and `ai-tiers-ci-cargo` retain apt downloads and the Cargo registry between runs.
+The first run requires network access, including Cargo dependency resolution because `tools/aix` has no committed lockfile.
+Later runs reuse downloads but still update apt metadata and may contact package registries.
+Remove these volumes to reset caches. Revert the runner and workflow additions to remove local verification support.

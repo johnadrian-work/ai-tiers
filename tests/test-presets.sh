@@ -113,7 +113,7 @@ if preset=="classic":
 else:
     assert brief[0]==plan[0]==0 and brief[2]==plan[2]==width,panes
     assert brief[1]<plan[1]<main[1]==team[1],panes
-    if preset=="focus": assert team[3]==1,panes
+
 print("valid")' "$preset" "$width" "$(tm display -pt "$sess" '#{window_height}')"
 }
 CAP="$T/captures.txt"
@@ -141,6 +141,12 @@ for preset in plan-top classic focus; do
     await contains launch "✓ run" || :
     bp=$(pane BRIEF); pp=$(pane PLAN); dp=$(pane DETAIL)
     run=$(find "$T/home/.ai-runs" -name layout.sh -printf '%T@ %h\n' | sort -nr | head -1 | cut -d' ' -f2-)
+    if [ "$preset" = focus ]; then
+      eventually <<'CHECK'
+      check "$preset $dim CLAUDE fills window" "$(tm display -p -t "$(pane CLAUDE)" '#{pane_width}:#{window_zoomed_flag}')" "$width:1"
+CHECK
+      TMUX="$(tm display -p '#{socket_path}'),0,0" "$run/focus.sh"
+    fi
     ready() { [ "$(height BRIEF)" = "$expected" ] && contains "$bp" START; }
     expected=1; [ "$preset" = classic ] || [ "$rows" -lt 35 ] || expected=3
     await ready || :
@@ -175,7 +181,7 @@ CHECK
 CHECK
       if [ "$rows" -lt 35 ]; then
         eventually <<'CHECK'
-        check "$preset $dim short plan" "$(height PLAN)" 2
+        check "$preset $dim short plan" "$(height PLAN)" 3
 CHECK
       fi
       eventually <<'CHECK'
@@ -184,9 +190,9 @@ CHECK
     fi
     if [ "$preset" != classic ]; then
       printf -- '- [~] 界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界\n- [ ] NEXTSTEP\n' > "$run/plan.md"
-      if [ "$(height PLAN)" -le 2 ]; then await contains "$pp" '~1 left' || :; else await contains "$pp" NEXTSTEP || :; fi
+      if [ "$(height PLAN)" -le 2 ]; then await contains "$pp" '~2 left' || :; else await contains "$pp" NEXTSTEP || :; fi
       eventually <<'CHECK'
-      check "$preset $dim plan shows pending progress without CJK wrap" "$( { contains "$pp" NEXTSTEP || contains "$pp" '~1 left'; } && contains "$pp" '← now' && echo yes)" yes
+      check "$preset $dim plan shows pending progress without CJK wrap" "$( { contains "$pp" NEXTSTEP || contains "$pp" '~2 left'; } && contains "$pp" '← now' && echo yes)" yes
 CHECK
     fi
     eventually <<'CHECK'
@@ -213,7 +219,7 @@ CHECK
       TMUX="$(tm display -p '#{socket_path}'),0,0" "$run/layout.sh"
       await contains "$(pane TEAM)" agy || :
       eventually <<'CHECK'
-      check "$preset $dim compact ACT NOW agents" "$(contains "$(pane TEAM)" agy && echo yes)" yes
+      check "$preset $dim focused CLAUDE fills width" "$(tm display -p -t "$(pane CLAUDE)" '#{pane_width}:#{window_zoomed_flag}')" "$width:1"
 CHECK
       TMUX="$(tm display -p '#{socket_path}'),0,0" "$run/focus.sh"
       all_agents() { contains "$(pane TEAM)" agy && contains "$(pane TEAM)" codex && contains "$(pane TEAM)" qwen; }
@@ -232,10 +238,31 @@ CHECK
     eventually <<'CHECK'
     check "$preset $dim toggle twice restores geometry" "$(layout)" "$before"
 CHECK
+    TMUX="$(tm display -p '#{socket_path}'),0,0" "$run/focus.sh"
+    tm resize-window -t "$sess" -y "$((rows+5))"
+    pending_ready() { [ -f "$run/layout.pending" ]; }
+    await pending_ready
+    check "$preset $dim focused resize preserves zoom" "$(tm display -pt "$sess" '#{window_zoomed_flag}')" 1
+    tm resize-pane -Z -t "$(pane CLAUDE)"
+    reflowed() { [ ! -f "$run/layout.pending" ] && [ "$(height PLAN)" = 4 ] && [ "$(height TEAM)" = "$base_team" ]; }
+    await reflowed
+    check "$preset $dim native unzoom reflows panes" "$(height PLAN):$(height TEAM)" "4:$base_team"
+    tm resize-window -t "$sess" -y "$rows"
+    TMUX="$(tm display -p '#{socket_path}'),0,0" "$run/layout.sh"
+    check "$preset $dim native unzoom clears focus" "$(tm show -wqv -t "$sess" @team_layout_focus):$(tm display -pt "$sess" '#{window_zoomed_flag}')" 0:0
+    TMUX="$(tm display -p '#{socket_path}'),0,0" "$run/focus.sh"
+    check "$preset $dim one toggle refocuses" "$(tm display -pt "$(pane CLAUDE)" '#{window_zoomed_flag}:#{pane_active}')" 1:1
+    TMUX="$(tm display -p '#{socket_path}'),0,0" "$run/focus.sh"
+    tm resize-window -t "$sess" -y 9
+    TMUX="$(tm display -p '#{socket_path}'),0,0" "$run/layout.sh"
+    check "$preset $dim nine-row layout succeeds" "$?" 0
+    tm resize-window -t "$sess" -y "$rows"
+    TMUX="$(tm display -p '#{socket_path}'),0,0" "$run/layout.sh"
     # Finish any in-flight layout before setting zoom; queued layouts must observe it.
     exec 9> "$run/layout.lock"
     flock 9
     tm resize-pane -Z -t "$dp"
+    tm set -w -t "$sess" @team_layout_focus 1
     tm resize-window -t "$sess" -x "$((width-1))" -y "$rows"
     flock -u 9
     exec 9>&-
@@ -243,6 +270,8 @@ CHECK
     eventually <<'CHECK'
     check "$preset $dim resize preserves zoom" "$(tm display -p -t "$dp" '#{window_zoomed_flag}')" 1
 CHECK
+    TMUX="$(tm display -p '#{socket_path}'),0,0" "$run/focus.sh"
+    check "$preset $dim toggle preserves other pane zoom" "$(tm display -pt "$dp" '#{window_zoomed_flag}:#{pane_active}')" 1:1
     tm resize-pane -Z -t "$dp"
     tm resize-window -t "$sess" -x "$width" -y "$rows"
     TMUX="$(tm display -p '#{socket_path}'),0,0" "$run/layout.sh"
@@ -292,10 +321,10 @@ CHECK
 CHECK
       tm send-keys -t client q
       tm send-keys -t client "$prefix" t
-      focused() { [ "$(height TEAM)" = 1 ]; }
+      focused() { [ "$(tm display -pt "$sess" '#{window_zoomed_flag}')" = 1 ]; }
       await focused || :
       eventually <<'CHECK'
-      check "prefix t focuses real client" "$(height TEAM)" 1
+      check "prefix t focuses real client" "$(tm display -p -t "$(pane CLAUDE)" '#{pane_width}:#{window_zoomed_flag}')" "$width:1"
 CHECK
       tm send-keys -t client "$prefix" t
       restored() { [ "$(layout)" = "$before" ]; }
@@ -324,10 +353,10 @@ CHECK
     if [ "$preset:$dim" = plan-top:120x40 ]; then
       tm resize-window -t "$sess" -x 120 -y 34
       TMUX="$(tm display -p '#{socket_path}'),0,0" "$run/layout.sh"
-      short_band() { [ "$(height BRIEF):$(height PLAN)" = 1:2 ]; }
+      short_band() { [ "$(height BRIEF):$(height PLAN)" = 1:3 ]; }
       await short_band || :
       eventually <<'CHECK'
-      check "height 34 selects compact band" "$(height BRIEF):$(height PLAN)" 1:2
+      check "height 34 selects compact band" "$(height BRIEF):$(height PLAN)" 1:3
 CHECK
       tm resize-window -t "$sess" -x 120 -y 35
       TMUX="$(tm display -p '#{socket_path}'),0,0" "$run/layout.sh"

@@ -120,6 +120,31 @@ pass=0; fail=0
 ok()  { pass=$((pass+1)); printf '  ok    %s\n' "$1"; }
 bad() { fail=$((fail+1)); printf '  FAIL  %s — %s\n' "$1" "$2"; }
 check() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "expected '$3', got '$2'"; fi; }
+
+# Reject unsupported tmux before creating a session or showing the worker picker.
+mkdir -p "$T/old-tmux"
+printf '#!/bin/sh\necho "tmux 3.2a"\n' > "$T/old-tmux/tmux"
+chmod +x "$T/old-tmux/tmux"
+version_error=$(PATH="$T/old-tmux:$PATH" "$REPO/bin/ai-team" "$T" 2>&1)
+version_rc=$?
+check "tmux version guard rejects 3.2" "$version_rc" 1
+check "tmux version guard explains requirement" "$(printf '%s' "$version_error" | grep -c 'tmux >= 3.3 required')" 1
+printf '#!/bin/sh\nexit 0\n' > "$T/old-tmux/claude"
+chmod +x "$T/old-tmux/claude"
+for version in 'tmux 3.3' 'tmux 3.3a' 'tmux 4.0' 'tmux next-3.4' 'tmux 03.08' 'tmux 2.9a' 'tmux next-3.2' 'tmux unknown'; do
+  printf '#!/bin/sh\ncase "$1" in -V) echo "%s";; *) exit 88;; esac\n' "$version" > "$T/old-tmux/tmux"
+  version_error=$(PATH="$T/old-tmux:$PATH" timeout 5 "$REPO/bin/ai-team" "$T" </dev/null 2>&1)
+  version_rc=$?
+  case "$version" in
+    'tmux 2.9a'|'tmux next-3.2'|'tmux unknown')
+      check "$version is rejected" "$version_rc" 1
+      check "$version explains requirement" "$(printf '%s' "$version_error" | grep -c 'tmux >= 3.3 required')" 1 ;;
+    *) check "$version passes version guard and reaches the picker" "$(printf '%s' "$version_error" | grep -c 'claude always orchestrates')" 1 ;;
+  esac
+done
+printf '#!/bin/sh\necho "tmux 3.2a"\n' > "$T/old-tmux/tmux"
+PATH="$T/old-tmux:$PATH" "$REPO/bin/ai-team" --help >/dev/null
+check "Help bypasses unsupported tmux" "$?" 0
 newrun() { R="$T/runs/proj/$1"; mkdir -p "$R"; printf 'agy=auto\n' > "$R/team.env"
            printf 'AWAITING TASKS · agy\n' > "$R/agy.log"; export AI_RUN="$R"; }
 
@@ -864,6 +889,7 @@ sleep 1.3
 check "HUP stops worker and watchdog" "$rc:$(cat "$R/agy.status")" "130:failed"
 AI_STALL_SECS=0 ai-task agy x >/dev/null 2>&1; check "AI_STALL_SECS=0 → rc 2" "$?" 2
 
+R="$T/runs/watch/git"; mkdir -p "$R"; printf 'agy=auto\n' > "$R/team.env"; export AI_RUN="$R"
 mkdir -p "$T/git-project"
 git -C "$T/git-project" init -q
 touch "$T/git-project/removed"
@@ -1468,7 +1494,7 @@ env = dict(os.environ, PATH=f"{mock}:{os.environ['PATH']}", TERM="xterm", TMUX="
 (mock / "tmux").write_text("""#!/bin/bash
 case "$1" in
  show) case "${*: -1}" in @team_pin) cat "$REG_RUN/pin";; @team_attention) echo agy;; esac;;
- display-message) if [[ "$*" == *session_attached* ]]; then cat "$REG_RUN/visibility"; else echo "${*: -1}" > "$REG_RUN/message"; fi;;
+ display-message) if [[ "$*" == *session_attached* ]]; then v=$(cat "$REG_RUN/visibility"); echo "$v" >> "$REG_RUN/observed"; echo "$v"; else echo "${*: -1}" > "$REG_RUN/message"; fi;;
  set) case "${*: -2:1}" in @team_pin) echo "${*: -1}" > "$REG_RUN/pin";; esac;;
 esac
 """)
@@ -1498,8 +1524,16 @@ assert "$agent.pane" not in (repo / "bin/ai-task").read_text()
 # Intercept rename: complete temporary must exist before destination is replaced.
 (mock / "mv").write_text("""#!/bin/bash
 src="${*: -2:1}"
+shopt -s nullglob
+temporaries=("$REG_RUN"/.seen.*)
+[ "${#temporaries[@]}" -eq 1 ] || { echo 'stale acknowledgement temporary' >&2; exit 98; }
 grep -qE '^[0-9]+[.][0-9]{9}$' "$src" || exit 99
 echo rename >> "$REG_RUN/renames"
+if [ -e "$REG_RUN/fail-rename" ]; then
+  rm "$REG_RUN/fail-rename"
+  echo 'injected rename failure' >&2
+  exit 1
+fi
 exec /bin/mv "$@"
 """)
 (mock / "mv").chmod(0o755)
@@ -1515,32 +1549,65 @@ def drain():
     except OSError:
         pass
 threading.Thread(target=drain, daemon=True).start()
-proc = subprocess.Popen([repo / "bin/ai-pane", "--detail", run], env=env, stdout=slave, stderr=subprocess.DEVNULL, start_new_session=True)
+errors = (run / "pane.stderr").open("w+")
+proc = subprocess.Popen([repo / "bin/ai-pane", "--detail", run], env=env, stdout=slave, stderr=errors, start_new_session=True)
 os.close(slave)
+def wait_for(predicate, label, child=None, stderr=None):
+    child = proc if child is None else child
+    stderr = errors if stderr is None else stderr
+    deadline = time.monotonic() + 6
+    while True:
+        status = child.poll()
+        stderr.flush(); stderr.seek(0)
+        diagnostic = f"{label}: status={status}, stderr={stderr.read()!r}"
+        assert status is None, diagnostic
+        if predicate(): return
+        assert time.monotonic() < deadline, "timeout: " + diagnostic
+        time.sleep(.05)
 def wait_seen(expected):
-    for _ in range(30):
-        seen = run / "agy.1.seen"
-        if seen.exists() and seen.read_text().strip() == expected:
-            return
-        time.sleep(.1)
-    raise AssertionError("acknowledgement missing")
+    seen = run / "agy.1.seen"
+    wait_for(lambda: seen.exists() and seen.read_text() == expected + "\n", "exact acknowledgement")
+def observe(visibility):
+    (run / "observed").write_text("")
+    (run / "visibility").write_text(visibility)
+    # Two observations prove the preceding frame finished before the assertion.
+    wait_for(lambda: (run / "observed").read_text().splitlines().count(visibility) >= 2,
+             "visibility " + visibility)
 try:
     for visibility in ("0 1 0 1", "1 0 0 1", "1 1 1 0"):
-        (run / "visibility").write_text(visibility)
-        time.sleep(1.3)
+        observe(visibility)
         assert not (run / "agy.1.seen").exists(), visibility
-    (run / "visibility").write_text("1 1 0 0")
+    (run / "detach.json").write_text("{}")
+    observe("1 1 0 0")
+    assert not (run / "agy.1.seen").exists(), "detached frame acknowledged"
+    (run / "detach.json").unlink()
     wait_seen(stamp)
     assert not list(run.glob(".seen.*")), "atomic temporary left over"
-    time.sleep(1.3)  # allow next tick to observe the acknowledged state
+    observe("1 1 0 0")
+    (run / "fail-rename").touch()
     (run / "agy.1.seen").write_text("corrupt")
+    wait_for(lambda: not (run / "fail-rename").exists(), "rename failure")
+    # The next visibility query cannot occur until failure cleanup finishes.
+    observe("1 1 0 0")
     wait_seen(stamp)
-    assert not list(run.glob(".seen.*"))
-    assert (run / "renames").read_text().count("rename") >= 2
+    assert not list(run.glob(".seen.*")), "failed rename temporary left over"
+    assert (run / "renames").read_text().count("rename") >= 3
+    # An exited child must fail immediately and preserve status and stderr.
+    with (run / "child.stderr").open("w+") as child_errors:
+        child = subprocess.Popen(["bash", "-c", "sleep .1; echo child-failed >&2; exit 23"], stderr=child_errors)
+        started = time.monotonic()
+        try:
+            wait_for(lambda: False, "child exit", child, child_errors)
+        except AssertionError as error:
+            assert "status=23" in str(error) and "child-failed" in str(error), error
+            assert time.monotonic() - started < 1
+        else:
+            raise AssertionError("exited child was ignored")
 finally:
     import signal
-    os.killpg(proc.pid, signal.SIGTERM)
-    proc.wait()
+    if proc.poll() is None: os.killpg(proc.pid, signal.SIGTERM)
+    proc.wait(timeout=5)
+    errors.close()
     os.close(master)
 # TZ does not change the completion identity.
 env["TZ"] = "Pacific/Honolulu"
