@@ -353,11 +353,15 @@ run="${1:-}"; agent="${2:-codex}"; color="${3:-$T_MUTED}"
 [[ "$color" =~ ^#[[:xdigit:]]{6}$ ]] || color="$T_MUTED"
 ACC=$(ansi "$color")
 
-render_md() {  # <file> <width>: word-wrapped markdown, links shown as their text, colour via batcat
-  cat "$1" 2>/dev/null | clean | sed -E 's/\[([^]]+)\]\([^)]+\)/\1/g; s/\*\*//g' | fold -s -w "$2" |
-    if command -v batcat >/dev/null && [ -z "${NO_COLOR:-}" ]; then
-      batcat -l md --style=plain --color=always --paging=never --wrap=never
-    else cat; fi
+render_md() {  # <file> <width>: render Markdown with the shared theme; retain a plain fallback.
+  [ -r "$1" ] || return 0
+  local rendered
+  if rendered=$(clean < "$1" | python3 -I "$BIN/../share/md-render.py" "$2" \
+      "$T_INK" "$T_ACC" "$T_MUTED" "$T_HINT" "$T_GROUND" 2>/dev/null); then
+    printf '%s\n' "$rendered"
+  else
+    clean < "$1" | fold -s -w "$2"
+  fi
 }
 
 # codex logs every tool call as "exec\n<command>\n succeeded|failed …": one line per call.

@@ -8,6 +8,7 @@ docs/CONFIG.md | private-term | vatra | Deprecated compatibility identifier.
 share/theme.sh | private-term | poarta | Deprecated compatibility identifier.
 share/theme.sh | private-term | vatra | Deprecated compatibility identifier.
 tests/test-config.py | private-term | CULTERIO_ROOT | Deprecated compatibility identifier.
+tests/test-ai.sh | private-term | poarta | Deprecated skin alias regression test.
 tests/test-config.py | private-term | poarta | Deprecated compatibility identifier.
 tests/test-config.py | private-term | vatra | Deprecated compatibility identifier.
 tests/test-layout.sh | private-term | poarta | Deprecated compatibility identifier.

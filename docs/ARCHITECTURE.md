@@ -205,3 +205,13 @@ All suites run without network access or live model calls:
 - [docs/CONFIG.md](CONFIG.md) — `config.toml` schema, environment variables, memory connector, and hooks
 - [docs/TEAM_MODE.md](TEAM_MODE.md) — complete team workflow, layout presets, phases, and isolation limits
 - [AGENTS.md](../AGENTS.md) — contributor and AI-agent rules
+
+DETAIL Markdown uses `share/md-render.py` with colors supplied by `share/theme.sh`.
+Headings omit markers; code uses muted text, and links retain their URLs.
+Code fences close only with the same delimiter character and at least the opening length.
+If Python fails, DETAIL falls back to plain wrapped text. `NO_COLOR` disables styling.
+The solo launcher loads theme slots only for the interactive menu and does not paint a background.
+Legacy aliases and custom skins use the same loader; unavailable palettes disable menu styling without changing child `NO_COLOR`.
+Emerald inherits the terminal background.
+Contrast checks use black for the inherited background; custom terminal backgrounds can change contrast.
+Run `python3 -I tests/test-theme-contrast.py` to check normal text on all three skin surfaces.

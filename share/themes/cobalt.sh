@@ -1,10 +1,10 @@
 # The cobalt palette. Loaded by share/theme.sh.
 T_BAR="#0A0F1A"      # --color-canvas
 T_SUNKEN="#0F172A"   # --color-surface-muted
-T_INK="#F8FAFC"      # --color-ink-strong
+T_INK="#E2E8F0"      # --color-ink-strong
 T_INK2="#E2E8F0"     # --color-ink
 T_MUTED="#94A3B8"    # --color-ink-muted
-T_HINT="#64748B"     # --color-ink-subtle
+T_HINT="#8291A8"     # --color-ink-subtle
 T_RULE="#1E293B"     # --color-border-subtle
 T_RULE2="#334155"    # --color-border
 T_ACC="#5B9DFF"      # --color-cobalt-500

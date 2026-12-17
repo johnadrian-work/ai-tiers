@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.47.0 — 2026-12-17
+
+- Render DETAIL Markdown with theme colors, readable headings, muted code, bullets, and preserved link URLs.
+- Raise emerald and cobalt hint contrast, soften cobalt and brass body ink, and preserve the default terminal background.
+- Use shared theme slots in the solo launcher and honor `NO_COLOR`.
+- Preserve legacy and custom skin colors without changing child `NO_COLOR`; tolerate missing themes and completed Markdown files.
+- Preserve tabs, single-line code spans, and code inside emphasis and links in DETAIL; match fenced code delimiters by character and length.
+- Add luminance and contrast checks, renderer regressions, and four-skin render captures.
+- Rollback: revert the 0.47.0 patch. Run files and pane layouts do not change.
+
 ## 0.46.1 — 2026-12-13
 
 - Remove qwen from review and verification: the orchestrator prompt names codex, agy, or a Claude worker as reviewers, and the qwen profile lists review as unsuitable (precision 47%, n=58 claims).

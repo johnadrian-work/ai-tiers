@@ -11,7 +11,7 @@ mkdir -p "$T/bin" "$T/home" "$T/proj"
 
 # agents: print what they got and where they run; exit code chosen by the caller
 for a in claude agy codex opencode qwen gemini; do
-  printf '#!/bin/bash\necho "%s-STUB $* PWD=$PWD"\necho "SESSION_ID_EXPORTED=$(env | grep -c ^SESSION_ID=) KEY_EXPORTED=$(env | grep -c ^OPENROUTER_API_KEY=)"\nsleep "${STUB_SLEEP:-0}"\nexit "${STUB_RC:-0}"\n' "${a^^}" > "$T/bin/$a"
+  printf '#!/bin/bash\necho "%s-STUB $* PWD=$PWD"\necho "SESSION_ID_EXPORTED=$(env | grep -c ^SESSION_ID=) KEY_EXPORTED=$(env | grep -c ^OPENROUTER_API_KEY=)"\necho "NO_COLOR_STATE=${NO_COLOR-unset}"\nsleep "${STUB_SLEEP:-0}"\nexit "${STUB_RC:-0}"\n' "${a^^}" > "$T/bin/$a"
   chmod +x "$T/bin/$a"
 done
 # curl: the OpenRouter credits probe (and the local ones, which only need "some JSON")
@@ -69,12 +69,49 @@ out=$(menu '\n\n'); check "Empty menu input returns rc 0" "$(cat "$T/rc")" 0
 version=$(cat "$REPO/VERSION")
 check "Solo banner displays the version once" "$(grep -Fc "v$version" <<<"$out")" 1
 check "Banner precedes the project prompt" "$(awk -v v="v$version" 'index($0,v) {b=NR} /ai-tiers · project > / {p=NR} END {print (b > 0 && p > b)}' <<<"$out")" 1
+# Inspect raw output because menu() strips ANSI for the other assertions.
+NO_COLOR='' AI_THEME=poarta menu '\n\n' >/dev/null
+has "Legacy poarta skin colors the menu" "$(cat "$T/out")" $'\033\[38;2;'
+for value in '' preserved; do
+  NO_COLOR="$value" AI_THEME=poarta menu '\nc\n' >/dev/null
+  has "Menu preserves child NO_COLOR='$value'" "$(cat "$T/out")" "NO_COLOR_STATE=$value$"
+done
+env -u NO_COLOR AI_THEME=poarta "$AI" claude >"$T/child.out"
+has "Launcher preserves unset child NO_COLOR" "$(cat "$T/child.out")" 'NO_COLOR_STATE=unset$'
 # Same launcher, isolated team stub: no real tmux or agents launched.
 mkdir -p "$T/team/bin"
 cp "$AI" "$T/team/bin/ai"; cp "$REPO/VERSION" "$T/team/VERSION"
 # The launcher uses the shared configuration loader beside bin/.
 mkdir -p "$T/team/share"
-cp "$REPO/share/config.sh" "$REPO/share/config.py" "$T/team/share/"
+cp "$REPO/share/config.sh" "$REPO/share/config.py" "$REPO/share/theme.sh" "$T/team/share/"
+cp -r "$REPO/share/themes" "$T/team/share/"
+# Help and version must survive unknown or unavailable themes without diagnostics.
+for flag in --help --version; do
+  AI_THEME=does-not-exist "$T/team/bin/ai" "$flag" >"$T/theme.out" 2>"$T/theme.err"
+  check "Unknown theme keeps $flag available" "$?" 0
+  check "Unknown theme keeps $flag silent on stderr" "$(cat "$T/theme.err")" ""
+done
+mv "$T/team/share/theme.sh" "$T/team/share/theme.saved"
+for flag in --help --version; do
+  "$T/team/bin/ai" "$flag" >"$T/theme.out" 2>"$T/theme.err"
+  check "Missing theme keeps $flag available" "$?" 0
+  check "Missing theme keeps $flag silent on stderr" "$(cat "$T/theme.err")" ""
+done
+mv "$T/team/share/theme.saved" "$T/team/share/theme.sh"
+
+mv "$T/team/share/themes" "$T/team/share/themes.saved"
+"$T/team/bin/ai" --version >"$T/theme.out" 2>"$T/theme.err"
+check "Missing skins keep --version available" "$?" 0
+check "Missing skins keep --version silent on stderr" "$(cat "$T/theme.err")" ""
+check "Missing skins preserve version output" "$(cat "$T/theme.out")" "ai-tiers $version"
+printf '\n\n' | "$T/team/bin/ai" >"$T/theme.out" 2>"$T/theme.err"
+hasnt "Missing skins avoid palette arithmetic errors" "$(cat "$T/theme.err")" 'invalid integer constant'
+hasnt "Missing skins render without color" "$(cat "$T/theme.out")" $'\033\['
+mv "$T/team/share/themes.saved" "$T/team/share/themes"
+cp "$T/team/share/themes/emerald.sh" "$T/team/share/themes/custom.sh"
+printf '\n\n' | NO_COLOR='' AI_THEME=custom "$T/team/bin/ai" >"$T/theme.out" 2>"$T/theme.err"
+has "Custom skin colors the menu" "$(cat "$T/theme.out")" $'\033\[38;2;'
+
 printf '#!/bin/bash\necho TEAM-STUB\n' > "$T/team/bin/ai-team"
 chmod +x "$T/team/bin/ai-team"
 team_out=$(printf 'e\n' | "$T/team/bin/ai" 2>&1 | strip)
