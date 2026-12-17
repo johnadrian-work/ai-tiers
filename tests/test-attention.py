@@ -512,6 +512,30 @@ class AwayTests(unittest.TestCase):
                 self.assertEqual(any(c[0] == 'display-message' for c in calls), not failed and dimensions != '100 30')
                 self.assertEqual((self.run / 'away-summary.txt').exists(), not failed)
 
+    def test_popup_colors_spacing_and_plain_summary(self):
+        message = '◆ codex #1 answered\n✗ agy #2 failed\n'
+        path = self.run / 'away-summary.txt'
+        path.write_text(message)
+        real_read = os.read
+        for plain in (False, True):
+            with patch.dict(os.environ, {'AI_THEME': 'cobalt', 'NO_COLOR': '1' if plain else ''}), \
+                 patch.object(state.termios, 'tcgetattr', return_value=[]), \
+                 patch.object(state.termios, 'tcsetattr'), patch.object(state.tty, 'setraw'), \
+                 patch.object(state.os, 'read', side_effect=lambda fd, n: b'x' if fd == sys.stdin.fileno() else real_read(fd, n)), \
+                 patch('builtins.print') as output:
+                state.popup(self.run, '@1')
+                rendered = output.call_args.args[0]
+                self.assertEqual(re.sub(r'\x1b\[[0-9;]*m', '', rendered), message.replace('\n', '\r\n'))
+                if plain:
+                    self.assertNotIn('\x1b', rendered)
+                else:
+                    colors = subprocess.check_output(['bash', '-c',
+                        '. "$1/share/theme.sh"; ansi "$T_OK"; printf "\\n"; ansi "$T_BAD"',
+                        'bash', str(ROOT)], text=True).splitlines()
+                    self.assertIn(colors[0] + '◆ codex', rendered)
+                    self.assertIn(colors[1] + '✗ agy', rendered)
+                self.assertEqual(path.read_text(), message)
+
     def test_bare_u_jumps_and_other_key_dismisses(self):
         (self.run / 'away-summary.txt').write_text('Summary')
         for key in (b'u', b'x'):

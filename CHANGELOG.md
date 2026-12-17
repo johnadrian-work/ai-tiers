@@ -2,6 +2,8 @@
 
 ## 0.49.0 — 2026-12-17
 
+- Add isolated Docker verification from workflow steps with apt and Cargo caches and runner regression tests.
+
 - Show a reattach summary only for unseen answers, failures, or plan changes while away.
 - Count every appended task completion using detach cursors, including session switches.
 - Use `u` in the summary to jump DETAIL to the next unseen worker.

@@ -40,7 +40,7 @@ jobs:
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - name: shellcheck
-        run: shellcheck -S warning bin/ai bin/ai-task bin/ai-team bin/ai-pane bin/ai-verdict bin/ai-wait bin/ai-claude-state bin/tswitch share/config.sh share/crash-screen.sh install.sh scripts/check-public-tree.sh tests/*.sh
+        run: shellcheck -S warning bin/ai bin/ai-task bin/ai-team bin/ai-pane bin/ai-verdict bin/ai-wait bin/ai-claude-state bin/tswitch share/config.sh share/crash-screen.sh install.sh scripts/check-public-tree.sh scripts/ci-local.sh tests/*.sh
 
       - name: python
         run: |
@@ -66,6 +66,9 @@ jobs:
         run: su ci -c 'cd /tmp/src && export LANG=C.UTF-8 TERM=xterm-256color && set -e && tests/test-layout.sh'
       - name: presets suite
         run: su ci -c 'cd /tmp/src && export LANG=C.UTF-8 TERM=xterm-256color && set -e && tests/test-presets.sh'
+
+      - name: ci-local suite
+        run: su ci -c 'cd /tmp/src && tests/test-ci-local.sh'
 
       - name: aix (cargo test)
         run: |

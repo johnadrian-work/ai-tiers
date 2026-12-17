@@ -35,9 +35,11 @@ done
 label=helpers; [ "$running" -ne 1 ] || label=helper
 reset=''; clear=''
 if [ -z "${NO_COLOR:-}" ]; then reset=$(printf '\033[0m'); clear=$(printf '\033[H\033[2J'); fi
+saved_run=$run
+case "$run" in "$HOME"/*) saved_run="~${run#"$HOME"}" ;; esac
 case ",${AI_BELL:-waiting,permission,failed}," in *,failed,*) printf '\a';; esac
-printf '%s%s✗ CLAUDE · orchestrator · exited rc=%s%s\n%s%s\nRun saved: %s\n%s %s still running\nEnter close session    r restart claude in this run\n' \
-  "$clear" "$(ansi "$T_BAD")" "$rc" "$reset" "$(ansi "$T_INK")" "${error:0:${width:-80}}" "$run" "$running" "$label"
+printf '%s%s✗ CLAUDE · orchestrator · exited rc=%s%s\n%s%s\nRun saved:\n%s\n%s %s still running\nEnter close session    r restart claude in this run\n' \
+  "$clear" "$(ansi "$T_BAD")" "$rc" "$reset" "$(ansi "$T_INK")" "${error:0:${width:-80}}" "$saved_run" "$running" "$label"
 printf '%s' "$reset"
 while IFS= read -rsn1 key; do
   case "$key" in

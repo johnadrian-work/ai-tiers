@@ -65,7 +65,21 @@ def summary(run, before):
 
 
 def popup(run, window):
-    print((run / 'away-summary.txt').read_text().replace('\n', '\r\n'), flush=True)
+    message = (run / 'away-summary.txt').read_text()
+    colors = []
+    if not os.environ.get('NO_COLOR') and any(row.startswith(('◆ ', '✗ ')) for row in message.split('\n')):
+        theme = Path(__file__).resolve().parent / 'theme.sh'
+        try:
+            colors = subprocess.check_output(
+                ['bash', '-c', '. "$1"; ansi "$T_OK"; printf "\\n"; ansi "$T_BAD"',
+                 'bash', str(theme)], text=True).splitlines()
+        except (OSError, subprocess.CalledProcessError):
+            colors = []  # A broken theme must not hide the summary; show it plain.
+    if len(colors) == 2:
+        message = '\n'.join(colors[0 if row.startswith('◆ ') else 1] + row + '\x1b[0m'
+                            if row.startswith(('◆ ', '✗ ')) else row
+                            for row in message.split('\n'))
+    print(message.replace('\n', '\r\n'), flush=True)
     fd = sys.stdin.fileno()
     previous = termios.tcgetattr(fd)
     try:

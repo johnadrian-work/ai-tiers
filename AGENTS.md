@@ -25,6 +25,8 @@ Never commit personal or private infrastructure data to this repository:
 
 ## Verification before finishing
 
+Workers must run `scripts/ci-local.sh` before handing over a patch and report its last lines.
+
 Run the relevant verification commands and report exact results before claiming work is done:
 
 ```bash

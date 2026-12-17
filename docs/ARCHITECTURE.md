@@ -215,3 +215,16 @@ Legacy aliases and custom skins use the same loader; unavailable palettes disabl
 Emerald inherits the terminal background.
 Contrast checks use black for the inherited background; custom terminal backgrounds can change contrast.
 Run `python3 -I tests/test-theme-contrast.py` to check normal text on all three skin surfaces.
+
+## Local workflow verification
+
+Run `scripts/ci-local.sh` with Docker and Python 3 installed on the host.
+The runner derives commands and packages from `.github/workflows/verify.yml` and uses `ubuntu:26.04`.
+It rejects workflow syntax outside its supported schema instead of ignoring execution settings.
+It copies tracked, modified, ignored, and untracked files without changing the host tree.
+Git metadata is excluded; the container creates an independent repository from the snapshot, including for Git worktrees.
+The workflow runs shell suites as the non-root `ci` user. A failed step stops execution and prints its name and exit code.
+Named volumes `ai-tiers-ci-apt` and `ai-tiers-ci-cargo` retain apt downloads and the Cargo registry between runs.
+The first run requires network access, including Cargo dependency resolution because `tools/aix` has no committed lockfile.
+Later runs reuse downloads but still update apt metadata and may contact package registries.
+Remove these volumes to reset caches. Revert the runner and workflow additions to remove local verification support.

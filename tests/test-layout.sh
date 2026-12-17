@@ -1109,5 +1109,28 @@ CHECK
 done
 tm kill-session -t "$phase_session"
 
+# Saved paths abbreviate only a complete HOME directory prefix.
+python3 - "$REPO" <<'PYCRASH'
+import os, pathlib, subprocess, sys, tempfile
+repo = pathlib.Path(sys.argv[1])
+with tempfile.TemporaryDirectory() as directory:
+    root = pathlib.Path(directory)
+    home = root / 'home'
+    mock = root / 'bin'; mock.mkdir()
+    (mock / 'tmux').write_text('#!/bin/sh\necho 80\n')
+    (mock / 'tmux').chmod(0o755)
+    for run, expected in ((home / 'run', '~/run'),
+                          (root / 'homesuffix/run', str(root / 'homesuffix/run'))):
+        run.mkdir(parents=True)
+        result = subprocess.run(['bash', repo / 'share/crash-screen.sh', run, '3'],
+            input='\n', capture_output=True, text=True,
+            env=dict(os.environ, HOME=str(home), PATH=str(mock)+':'+os.environ['PATH'],
+                     TMUX_PANE='%1', NO_COLOR='1'))
+        assert result.returncode == 0, result
+        assert 'Run saved:\n' + expected + '\n' in result.stdout, result.stdout
+print('crash saved path: HOME boundary cases passed')
+PYCRASH
+[ "$?" -eq 0 ] || fail=$((fail+1))
+
 echo; echo "  $pass ok, $fail failed"
 [ "$fail" -eq 0 ]

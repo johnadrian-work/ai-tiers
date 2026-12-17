@@ -505,9 +505,11 @@ draw_detail() {  # the followed agent: border label + colour, 1-2 lines of the t
   # A completion is acknowledged only after this snapshot was drawn on DETAIL's terminal.
   if [ -t 1 ] && [ "$visible" = 1 ] && [ "${UNSEEN[$a]}" = 1 ] && [[ "${TASK[$a]}" =~ ^[0-9]+$ ]] && [[ "${END[$a]}" =~ ^[0-9]+[.][0-9]{9}$ ]]; then
     local seen_tmp
-    seen_tmp=$(mktemp "$run/.seen.XXXXXX") && {
-      printf '%s\n' "${END[$a]}" > "$seen_tmp" && mv -f -- "$seen_tmp" "$run/$a.${TASK[$a]}.seen"
-    }
+    if ! { seen_tmp=$(mktemp "$run/.seen.XXXXXX") &&
+      printf '%s\n' "${END[$a]}" > "$seen_tmp" && mv -f -- "$seen_tmp" "$run/$a.${TASK[$a]}.seen"; }; then
+      [ -z "$seen_tmp" ] || rm -f -- "$seen_tmp"
+      sig=""
+    fi
   fi
 }
 
