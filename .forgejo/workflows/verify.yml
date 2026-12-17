@@ -41,10 +41,13 @@ jobs:
 
       - name: python
         run: |
-          python3 -m py_compile share/setup.py tests/test-setup.py share/config.py share/connectors.py tests/test-config.py share/phases.py tests/test-phases.py share/team-render.py bin/ai-stats bin/ai-agy-stream share/ai-background.py share/codex-permissions.py tests/test-codex-sandbox.py
+          python3 -m py_compile share/md-render.py tests/test-md-render.py tests/test-theme-contrast.py share/setup.py tests/test-setup.py tests/test-pane-redraw.py share/config.py share/connectors.py tests/test-config.py share/phases.py tests/test-phases.py share/team-render.py bin/ai-stats bin/ai-agy-stream share/ai-background.py share/codex-permissions.py tests/test-codex-sandbox.py
           python3 -I tests/test-codex-sandbox.py --unit-only
           python3 -I tests/test-config.py
           python3 -I tests/test-setup.py
+          python3 -I tests/test-pane-redraw.py
+          python3 -I tests/test-md-render.py
+          python3 -I tests/test-theme-contrast.py
 
       # not as root: the suites check that an unwritable ledger / log is an error, and root writes anyway
       - name: Shell and tmux suites

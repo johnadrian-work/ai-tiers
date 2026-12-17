@@ -1,6 +1,6 @@
 # `ai-tiers` — Architecture and Design Decisions
 
-> Version: **0.44.2** · Source of truth: `bin/`, `share/`, and `tools/aix/`. If this document and the code disagree, the code is authoritative.
+> Version: **0.47.0** · Source of truth: `bin/`, `share/`, and `tools/aix/`. If this document and the code disagree, the code is authoritative.
 
 ---
 
@@ -182,7 +182,7 @@ Run with `--mode plan` and `--approval-mode plan` respectively (plus `env -i`). 
 All suites run without network access or live model calls:
 
 - `shellcheck -S warning` across `bin/`, `share/config.sh`, `install.sh`, `scripts/check-public-tree.sh`, and `tests/*.sh`
-- `python3 -m py_compile` plus `tests/test-codex-sandbox.py --unit-only`, `tests/test-config.py`, `tests/test-setup.py`
+- `python3 -m py_compile` plus `tests/test-codex-sandbox.py --unit-only`, `tests/test-config.py`, `tests/test-setup.py`, `tests/test-md-render.py`, `tests/test-theme-contrast.py`, `tests/test-pane-redraw.py`
 - `tests/test-ai.sh`, `tests/test-team.sh` (includes `test-security.py` and `test-attention.py`), `tests/test-layout.sh`, `tests/test-presets.sh`, `tests/test-public-tree.sh`
 - `(cd tools/aix && cargo test && cargo build)` and `python3 -I tests/test-audit.py`
 - `scripts/check-public-tree.sh` (public-tree hygiene gate)

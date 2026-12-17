@@ -8,6 +8,7 @@
 - Preserve legacy and custom skin colors without changing child `NO_COLOR`; tolerate missing themes and completed Markdown files.
 - Preserve tabs, single-line code spans, and code inside emphasis and links in DETAIL; match fenced code delimiters by character and length.
 - Add luminance and contrast checks, renderer regressions, and four-skin render captures.
+- Correct the DETAIL renderer documentation and add Markdown renderer and theme contrast checks to Forgejo CI.
 - Rollback: revert the 0.47.0 patch. Run files and pane layouts do not change.
 
 ## 0.46.1 — 2026-12-13

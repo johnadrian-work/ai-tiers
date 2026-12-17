@@ -1,6 +1,6 @@
 # Team Mode (`ai team`) — Workflow, Layout, Isolation, and Operations
 
-> Version: 0.46.1 · Source of truth: `bin/` and `share/`. If this guide and the code disagree, the code wins.
+> Version: 0.47.0 · Source of truth: `bin/` and `share/`. If this guide and the code disagree, the code wins.
 
 ## 1. Overview
 
@@ -42,7 +42,7 @@ At window heights below 35 rows, `BRIEF` shrinks to 1 row and `PLAN` to 2 rows; 
 - **Worker phases (`share/phases.py`):** a single watcher (`share/phases.py watch`), started by `ai-task` under the agent lock, polls the agent log (50 ms resolution) and writes `<agent>.phases` JSONL entries (`task`, `writable`, `time`, `phase`, `action`).
   - Phase progression: `queued → reading → searching → analyzing → editing → testing → answer → seen` (`editing` appears only on `--write` tasks).
   - `TEAM` shows `PHASE` at width >= 79 columns, `ROLE` at >= 66, and `MODEL` at >= 86; below 79 columns, `STATE` shows the active phase for running workers.
-  - `DETAIL` shows the phase strip with observed durations, recent `NOW` actions, and rendered output (`batcat` markdown when installed) plus recorded verdicts.
+  - `DETAIL` shows the phase strip with observed durations, recent `NOW` actions, and Markdown output rendered by `share/md-render.py` with theme colors, plus recorded verdicts. It falls back to plain wrapped text if Python or `share/md-render.py` fails. With a nonempty `NO_COLOR`, it prints plain text.
 - **Unseen results and attention jump:** completed or failed tasks stay marked `new answer` / `failed · not seen` in `TEAM` (and `N unseen` in the status bar) until `DETAIL` displays them while the session is attached, the window is active, and no other pane is zoomed. Acknowledgment is written atomically to `<agent>.<task>.seen`.
   - `prefix u` cycles focus through unseen `failed` → unseen `done` → `stalled` in team order.
   - `prefix y` prompts for an agent name to pin in `DETAIL` (empty Enter returns to auto-follow, which holds each active agent for at least 5 seconds to prevent flicker).
@@ -173,7 +173,7 @@ Free mode passes the user's inherited environment (with internal `AI_*` variable
 - **Pre-existing `tmux` server environment:** `tmux new-session` inherits the running `tmux` server's environment for new panes unless explicitly propagated (`ai-team` explicitly propagates `AI_THEME`, `AI_LAYOUT`, and configured `orchestrator.sh` variables).
 - **Multi-line paste in brief prompt:** `read -r -e` captures only the first line on multi-line paste; place long briefs in `todos.md` or pass a single line.
 - **Unseen / verdict atomicity:** `verdicts.jsonl` and `<agent>.log` are appended sequentially under `verdict.lock` (not a cross-file transaction). In `ai-wait`, a crash between writing `result` to stdout and touching `reported` can repeat delivery once.
-- **Testing:** run `tests/test-team.sh`, `tests/test-layout.sh`, `tests/test-presets.sh`, `python3 -I tests/test-pane-content.py`, `python3 -I tests/test-config.py`, `python3 -I tests/test-setup.py`, and `python3 -I tests/test-codex-sandbox.py --unit-only`. All suites use local stubs (no network, no API cost).
+- **Testing:** run `tests/test-team.sh`, `tests/test-layout.sh`, `tests/test-presets.sh`, `python3 -I tests/test-pane-content.py`, `python3 -I tests/test-config.py`, `python3 -I tests/test-setup.py`, `python3 -I tests/test-md-render.py`, `python3 -I tests/test-theme-contrast.py`, `python3 -I tests/test-pane-redraw.py`, and `python3 -I tests/test-codex-sandbox.py --unit-only`. All suites use local stubs (no network, no API cost).
 
 ### Help and invalid paths
 
