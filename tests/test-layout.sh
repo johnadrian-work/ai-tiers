@@ -56,7 +56,7 @@ mkdir -p "$T/sleep-bin" "$T/bin" "$T/home/.gemini/antigravity-cli" "$P"
 ln -s "$(command -v sleep)" "$T/sleep-bin/sleep"
 echo '{}' > "$T/home/.gemini/antigravity-cli/oauth_creds.json"
 # claude stub: runs until the test says quit, then exits 3 (a crash must not take the panes down)
-printf '#!/bin/bash\nwhile [ ! -e %q ]; do sleep 0.2; done\nexit 3\n' "$T/claude.quit" > "$T/bin/claude"
+printf '#!/bin/bash\nprintf "%%s\\n" "$AI_RUN" >> "$AI_RUN/claude.invocations"\nprintf "%%s\\0" "$@" > "$AI_RUN/claude.argv.$(wc -l < "$AI_RUN/claude.invocations")"\nwhile [ ! -e %q ]; do sleep 0.2; done\nexit 3\n' "$T/claude.quit" > "$T/bin/claude"
 # agy answers in stream-json (what ai-task asks for since 0.23.0): init + result
 printf '#!/bin/bash\nprintf '"'"'%%s\\n'"'"' '"'"'{"event":"init","conversation_id":"570b24ea-f749-4425-95dd-324af9a6ca7f","init":{}}'"'"' '"'"'{"event":"result","result":{"status":"SUCCESS","response":"ok\\n"}}'"'"'\n' > "$T/bin/agy"
 # aix stub: records its arguments (the conclusion must reach memory through `aix remember`)
@@ -136,6 +136,7 @@ chars() { printf '%s' "$1" | LC_ALL=C tr -d '\200-\277' | wc -c; }
 brief="FIRST is the harness working correctly? What do the project notes say about the harness and hooks? How do we verify the right panels without losing brief lines? Show the changed files, version, tests and who reported each finding in the conclusion. LAST"
 tm new-session -d -s launch -x 200 -y 50 -c "$T" \
   "env -i AI_LAYOUT=classic AI_CLAUDE_WORKERS=0 AI_SELF_IMPROVE='/test/legacy adapter.py' AI_SELF_IMPROVE_TIMEOUT=7 AI_MEMORY_ENABLED=1 AI_MEMORY_COMMAND='aix remember' HOME=$T/home PATH=$T/bin:$REPO/bin:/usr/bin:/bin TERM=tmux-256color TMUX=\"\$TMUX\" ai-team $(printf %q "$P"); $T/sleep-bin/sleep 30"
+tm set-hook -g 'client-session-changed[0]' 'display-message preserved-hook'
 wait_pane launch "number = toggle"
 tm send-keys -t launch S-F5; tm send-keys -t launch Delete; sleep 0.2   # ESC[15;2~ / ESC[3~: digits inside must not toggle
 tm send-keys -t launch Enter; wait_pane launch "roles:"          # workers: agy pre-checked
@@ -194,6 +195,15 @@ CHECK
 # with a literal `bg=#F97316` the "no block" check passed for a block in any other colour.
 # shellcheck source=../share/theme.sh
 . "$REPO/share/theme.sh"
+eventually <<'CHECK'
+check "Popup uses the theme accent" "$(tm show -v -t "$sess" popup-border-style)" "fg=$T_ACC"
+CHECK
+eventually <<'CHECK'
+check "Global session hook preserves existing index" "$(tm show-hooks -g | grep -c 'client-session-changed\[0\].*preserved-hook')" 1
+CHECK
+eventually <<'CHECK'
+check "Global fallback uses its own index" "$(tm show-hooks -g | grep -c 'client-session-changed\[7949\].*session-state')" 1
+CHECK
 eventually <<'CHECK'
 check "Theme uses an accent line for the active border" "$(tm show -v -t "$sess" pane-active-border-style)" "fg=$T_ACC"
 CHECK
@@ -376,6 +386,13 @@ check "Agent panes preserve commands with spaces and quotes" "$(COLUMNS=60 LINES
 check "Invalid color arguments use a muted footer without errors" "$(COLUMNS=60 LINES=12 timeout 1 "$REPO/bin/ai-pane" "$run" agy invalid 2>&1 | grep -c -e 'invalid' -e 'error' -e 'failure')" 0
 check "Four-column agent panes avoid fold width errors" "$(COLUMNS=4 LINES=12 timeout 1 "$REPO/bin/ai-pane" "$run" agy 2>&1 | grep -c 'illegal width')" 0
 
+for event in client-attached client-detached client-session-changed; do
+  check "Session installs $event hook" "$(tm show-hooks -t "$sess" | grep -c "^$event")" 1
+  if [ "$event" != client-session-changed ]; then
+    check "No global $event hook" "$(tm show-hooks -g | grep -c "^$event.*session-state")" 0
+  fi
+done
+
 # claude crashes (rc 3): the session stays until Enter, then closes; the conclusion still goes to memory
 printf 'Test conclusion: found a bug, codex 1/1 confirmed, recommend a patch.\n' > "$run/conclusion.md"
 TMUX="$(tm display -p '#{socket_path}'),0,0" "$run/focus.sh"
@@ -384,7 +401,7 @@ eventually <<'CHECK'
 check "Claude crashes preserve the session" "$(tm has-session -t "$sess" 2>/dev/null && echo yes || echo no)" yes
 CHECK
 eventually <<'CHECK'
-check "Claude crash messages include rc in its pane" "$(tm capture-pane -p -t "$cp" | grep -c 'claude exited with rc=3')" 1
+check "Claude crash messages include rc in its pane" "$(tm capture-pane -p -t "$cp" | grep -c 'exited rc=3')" 1
 CHECK
 eventually <<'CHECK'
 check "Focused crash reveals helper panes" "$(tm display -p -t "$cp" '#{window_zoomed_flag}')" 0
@@ -393,25 +410,47 @@ eventually <<'CHECK'
 check "Claude crash persists failed state" "$(cat "$run/claude.status"):$(tm show -pqv -t "$cp" @st)" failed:failed
 CHECK
 eventually <<'CHECK'
-check "Claude crash includes saved run and worker count" "$(tm capture-pane -p -t "$cp" | grep -c -e 'Run saved:' -e 'workers still running')" 2
+check "Claude crash includes saved run and worker count" "$(tm capture-pane -p -t "$cp" | grep -c -e 'Run saved:' -e 'helpers still running')" 2
 CHECK
+check "Crash defers connectors" "$(test -f "$T/aix.args" && echo yes || echo no)" no
+tm send-keys -t "$cp" x
+# Allow the ignored key to be processed, then wait for the persisted session state.
+sleep 0.2
 eventually <<'CHECK'
-check "conclusion.md → aix remember -p <project> -t team,ai-tiers -i 6, with text" "$(grep -c -x -- 'remember' "$T/aix.args"):$(grep -c -x -F -- "$(basename "$P")" "$T/aix.args"):$(grep -c -x -- 'team,ai-tiers' "$T/aix.args"):$(sed -n '/^-i$/{n;p}' "$T/aix.args"):$(grep -c 'Test conclusion: found a bug' "$T/aix.args")" "1:1:1:6:1"
+check "Other crash keys retain failed state" "$(cat "$run/claude.status"):$(tm display -p -t "$cp" '#{pane_dead}'):$(tm has-session -t "$sess" 2>/dev/null && echo yes || echo no)" failed:0:yes
 CHECK
+check "Other crash keys preserve session" "$(tm has-session -t "$sess" && echo yes)" yes
+tm send-keys -t "$cp" r
 eventually <<'CHECK'
-check "Conclusion header includes project and run before the pane message" "$(grep -c "^ai-tiers team · .* · $(basename "$run") · conclusion$" "$T/aix.args"):$(tm capture-pane -p -t "$cp" | grep -c 'conclusion saved by memory connector')" "1:1"
+check "Restart then second crash preserves failed screen" "$(cat "$run/claude.restarts" 2>/dev/null):$(cat "$run/claude.status")" 1:failed
 CHECK
+check "Restart reuses the same run" "$(grep -c -x -F "$run" "$run/claude.invocations")" 2
+check "Restart does not run connectors" "$(test -f "$T/aix.args" && echo yes || echo no)" no
+check "Restart receives exact recovery prompt and original flags" "$(python3 - "$run" "$(basename "$P")" <<'PYARGV'
+from pathlib import Path
+import sys
+run = Path(sys.argv[1])
+first = (run/'claude.argv.1').read_bytes().split(b'\0')[:-1]
+second = (run/'claude.argv.2').read_bytes().split(b'\0')[:-1]
+expected = [f"You were restarted after a crash. Read plan.md, verdicts.jsonl, and brief.md in {run}. Inspect worker statuses and collect active or unreported jobs through ai-wait before continuing.",
+            '-n', 'team · '+sys.argv[2], '--append-system-prompt-file', str(run/'orchestrator.md'),
+            '--settings', str(run/'hooks.json'), '--add-dir', str(run), '--allowedTools',
+            'Bash(ai-task:*)', 'Bash(ai-wait:*)', 'Bash(ai-verdict:*)']
+print(second == [s.encode() for s in expected] and first[1:] == second[1:] and b'--resume' not in second)
+PYARGV
+)" True
 tm send-keys -t "$cp" Enter
 eventually <<'CHECK'
 check "Enter after crash closes session" "$(tm has-session -t "$sess" 2>/dev/null && echo yes || echo no)" no
 CHECK
+check "Close runs conclusion connector with original metadata" "$(grep -c -x -- remember "$T/aix.args"):$(grep -c -x -F -- "$(basename "$P")" "$T/aix.args"):$(grep -c -x -- team,ai-tiers "$T/aix.args"):$(sed -n '/^-i$/{n;p}' "$T/aix.args"):$(grep -c 'Test conclusion: found a bug' "$T/aix.args")" 1:1:1:6:1
 
 # 0.25.1: a short window (24 rows) with two workers — the PLAN pane took one more halving and the last
 # worker's split had no rows left: no pane for it, and its label landed on the previous worker's pane
 printf '#!/bin/bash\nexit 0\n' > "$T/bin/codex"; chmod +x "$T/bin/codex"
 mkdir -p "$T/home/.codex"; echo '{}' > "$T/home/.codex/auth.json"
 tm new-session -d -s launch2 -x 200 -y 24 -c "$T" \
-  "env -i AI_LAYOUT=classic AI_SANDBOX=0 AI_CLAUDE_WORKERS=0 HOME=$T/home PATH=$T/bin:$REPO/bin:/usr/bin:/bin TERM=tmux-256color TMUX=\"\$TMUX\" ai-team $(printf %q "$P"); $T/sleep-bin/sleep 30"
+  "env -i NO_COLOR=1 AI_LAYOUT=classic AI_SANDBOX=0 AI_CLAUDE_WORKERS=0 HOME=$T/home PATH=$T/bin:$REPO/bin:/usr/bin:/bin TERM=tmux-256color TMUX=\"\$TMUX\" ai-team $(printf %q "$P"); $T/sleep-bin/sleep 30"
 wait_pane launch2 "number = toggle"
 tm send-keys -t launch2 Enter; wait_pane launch2 "roles:"; tm send-keys -t launch2 Enter; wait_pane launch2 "^   >"
 # 0.25.3: a LONG brief on the short window — brief 12 + plan 4 left the helpers 3 and 1 rows
@@ -420,6 +459,12 @@ sess2=""; for _ in $(seq 20); do
   sess2=$(tm list-sessions -F '#{session_name}' 2>/dev/null | grep '^ai-pr-' | head -1)
   [ -n "$sess2" ] && break; sleep 0.1
 done
+eventually <<'CHECK'
+check "NO_COLOR leaves popup style at default" "$(tm show -Av -t "$sess2" popup-style)" "$(tm show -gv popup-style)"
+CHECK
+eventually <<'CHECK'
+check "NO_COLOR leaves popup border at default" "$(tm show -Av -t "$sess2" popup-border-style)" "$(tm show -gv popup-border-style)"
+CHECK
 eventually <<'CHECK'
 check "sess2 setup labels PLAN" "$(tm list-panes -t "$sess2" -F '#{@label}' | grep -c '^PLAN')" 1
 CHECK

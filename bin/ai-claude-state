@@ -56,6 +56,16 @@ except (ValueError,TypeError,AttributeError): pass
     esac ;;
   *) echo "usage: ai-claude-state UserPromptSubmit|PreToolUse|Notification|Stop|StopFailure  (hook JSON on stdin)" >&2; exit 2 ;;
 esac
+if [ "$ev" = StopFailure ] && [ -n "$run" ] && [ -d "$run" ]; then
+  printf '%s' "$input" | python3 -I -c '
+import json,re,sys
+try:
+    data=json.load(sys.stdin)
+    text=str(data.get("error") or data.get("message") or "") if isinstance(data, dict) else ""
+    print(re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]|[\x00-\x1f\x7f]", " ", text).strip()[-500:])
+except (ValueError,TypeError,AttributeError): pass
+' > "$run/claude.error"
+fi
 [ "$st" != waiting ] || phase=waiting
 [ -z "$phase" ] || { [ -z "$run" ] || [ ! -d "$run" ] || printf '%s\n' "$phase" > "$run/claude.phase"; }
 [ -n "$run" ] && [ -d "$run" ] && printf '%s\n' "$st" > "$run/claude.status"

@@ -40,11 +40,11 @@ jobs:
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - name: shellcheck
-        run: shellcheck -S warning bin/ai bin/ai-task bin/ai-team bin/ai-pane bin/ai-verdict bin/ai-wait bin/ai-claude-state bin/tswitch share/config.sh install.sh scripts/check-public-tree.sh tests/*.sh
+        run: shellcheck -S warning bin/ai bin/ai-task bin/ai-team bin/ai-pane bin/ai-verdict bin/ai-wait bin/ai-claude-state bin/tswitch share/config.sh share/crash-screen.sh install.sh scripts/check-public-tree.sh tests/*.sh
 
       - name: python
         run: |
-          python3 -m py_compile tests/test-pane-content.py share/md-render.py tests/test-md-render.py tests/test-theme-contrast.py share/setup.py tests/test-setup.py tests/test-pane-redraw.py share/config.py share/connectors.py tests/test-config.py share/phases.py tests/test-phases.py share/team-render.py bin/ai-stats bin/ai-agy-stream share/ai-background.py share/codex-permissions.py tests/test-codex-sandbox.py
+          python3 -m py_compile tests/test-pane-content.py share/md-render.py tests/test-md-render.py tests/test-theme-contrast.py share/setup.py tests/test-setup.py tests/test-pane-redraw.py share/config.py share/connectors.py tests/test-config.py share/phases.py share/session-state.py tests/test-phases.py share/team-render.py bin/ai-stats bin/ai-agy-stream share/ai-background.py share/codex-permissions.py tests/test-codex-sandbox.py
           python3 -I tests/test-codex-sandbox.py --unit-only
           python3 -I tests/test-pane-content.py
           python3 -I tests/test-config.py

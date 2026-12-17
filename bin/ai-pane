@@ -521,7 +521,7 @@ while :; do
     visibility=$(tmux display-message -p -t "${TMUX_PANE:-}" '#{session_attached} #{window_active} #{window_zoomed_flag} #{pane_active}' 2>/dev/null)
     visible=0
     read -r attached active zoomed pane_active <<< "$visibility"
-    if [[ "$attached" =~ ^[0-9]+$ ]] && [ "$attached" -gt 0 ] && [ "$active" = 1 ] && { [ "$zoomed" = 0 ] || [ "$pane_active" = 1 ]; }; then visible=1; fi
+    if [[ "$attached" =~ ^[0-9]+$ ]] && [ "$attached" -gt 0 ] && [ "$active" = 1 ] && [ ! -e "$run/detach.json" ] && [ ! -e "$run/away-popup" ] && { [ "$zoomed" = 0 ] || [ "$pane_active" = 1 ]; }; then visible=1; fi
     load_team; focus; agent=$followed
     if [ -z "$agent" ]; then   # team.env empty or unreadable: nothing to follow, nothing to index
       [ "$sig" = none ] || { printf '\033[H\033[J  %s○ no team in %s%s' "$MUTED" "$run/team.env" "$NC"; sig=none; }

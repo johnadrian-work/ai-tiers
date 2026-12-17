@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.49.0 — 2026-12-17
+
+- Show a reattach summary only for unseen answers, failures, or plan changes while away.
+- Count every appended task completion using detach cursors, including session switches.
+- Use `u` in the summary to jump DETAIL to the next unseen worker.
+- Restart crashed Claude with `r` in the same run and recover from durable team state.
+- Run exit connectors only when the session closes, never during a restart.
+- Require tmux 3.3 or later before creating a team session.
+- Rollback: restore version 0.48.0 to remove summaries and restart support; saved run ledgers remain compatible.
+
 ## 0.48.0 — 2026-12-17
 
 - Keep previous, current, and next PLAN steps visible, with state colors and accurate remaining counts.

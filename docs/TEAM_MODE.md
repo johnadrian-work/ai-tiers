@@ -151,6 +151,10 @@ Free mode passes the user's inherited environment (with internal `AI_*` variable
 | `orchestrator.md` / `.sh` | `ai-team` | System prompt and launcher script for Claude |
 | `hooks.json` | `ai-team` | Claude Code hook wiring for `ai-claude-state` |
 | `claude.status` / `.phase` / `.pane` | `ai-team`, `ai-claude-state` | Orchestrator status, observable phase, and tmux pane ID |
+| `detach.json` / `detach.lock` | `session-state.py` | Detach snapshot with ledger cursors and its session lock |
+| `away-summary.txt` / `away-popup` | `session-state.py` | Reattach summary and active popup marker |
+| `claude.error` | `ai-claude-state`, crash screen | Last failure message, cleared on restart |
+| `claude.restarts` | Crash screen | Number of fresh orchestrator restarts in this run |
 | `.plan-timing.json` | PLAN pane | First observed start epoch per active checklist line; redraws and pane restarts retain elapsed time. Completed or replaced lines are removed. |
 | `plan.md` | Orchestrator (`claude`) | Checklist rendered by `PLAN` (`- [ ]`, `- [~]`, `- [x]`) |
 | `conclusion.md` | Orchestrator (`claude`) | Final synthesis; up to 20 KB passed to optional memory connector on exit |
@@ -191,4 +195,35 @@ DETAIL NOW rows use `HH:MM:SS  verb  object` with muted timestamps, working-colo
 
 DETAIL phase chips use success, working, hint, and failure colors with matching glyphs. Durations use minutes and seconds above one minute. Idle workers show `—`; failed workers mark their last observed phase with `✗`. Selection uses a separate `▸` column.
 
-If Claude exits with a nonzero code, the run and pane become failed. The crash message shows the exit code, saved run directory, and running worker count. Inspect worker output before pressing Enter to close the session. Restart is not available.
+If Claude exits with a nonzero code, the run and pane become failed. The crash message shows the exit code, saved run directory, and running worker count. Inspect worker output before pressing Enter to close the session.
+
+### Away summaries and crash recovery (0.49.0)
+
+Team sessions require tmux 3.3 or later. Session-scoped `client-detached`,
+`client-attached`, and `client-session-changed` hooks track the last client leaving.
+Other clients can continue watching without creating an away interval.
+An indexed global `client-session-changed[7949]` fallback also handles switches
+into ordinary sessions, because tmux runs this hook in the destination context.
+It preserves other hook indices and operates only on registered team runs.
+
+The first reattach shows a summary only when an unseen answer, a failure, or a plan
+change occurred while away. An unchanged session stays silent regardless of elapsed time.
+Each appended task outcome is counted, including several completions from one worker.
+Press bare `u` inside the popup to jump DETAIL to the next unseen item.
+Any other key dismisses the popup. Existing prefix bindings remain unchanged.
+Small windows receive a status message instead. A visible crash screen takes precedence.
+
+The ephemeral `detach.json` stores the detach time, plan snapshot, and byte cursors
+for each task ledger. Reattach consumes it. `away-summary.txt` stores popup text;
+`detach.lock` serializes hook events. `away-popup` prevents DETAIL from acknowledging
+answers while the summary covers the screen. Existing run file formats remain unchanged.
+
+After a Claude crash, the session preserves its failed status and exposes helper panes.
+The screen shows the last error, saved run directory, and live helper count.
+Press `r` to start Claude fresh in the same run with the original flags.
+The recovery prompt directs Claude to `plan.md`, `verdicts.jsonl`, and unreported
+jobs through `ai-wait`. It does not use `--resume`.
+`claude.error` stores the last failure message; `claude.restarts` counts requested restarts.
+Another crash returns to the same recovery screen. Other keys leave it open.
+Press Enter to close the session. Exit connectors run once on Enter or a successful
+Claude exit, and never on `r`. Saved run files remain available after closing.

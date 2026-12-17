@@ -120,6 +120,31 @@ pass=0; fail=0
 ok()  { pass=$((pass+1)); printf '  ok    %s\n' "$1"; }
 bad() { fail=$((fail+1)); printf '  FAIL  %s — %s\n' "$1" "$2"; }
 check() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "expected '$3', got '$2'"; fi; }
+
+# Reject unsupported tmux before creating a session or showing the worker picker.
+mkdir -p "$T/old-tmux"
+printf '#!/bin/sh\necho "tmux 3.2a"\n' > "$T/old-tmux/tmux"
+chmod +x "$T/old-tmux/tmux"
+version_error=$(PATH="$T/old-tmux:$PATH" "$REPO/bin/ai-team" "$T" 2>&1)
+version_rc=$?
+check "tmux version guard rejects 3.2" "$version_rc" 1
+check "tmux version guard explains requirement" "$(printf '%s' "$version_error" | grep -c 'tmux >= 3.3 required')" 1
+printf '#!/bin/sh\nexit 0\n' > "$T/old-tmux/claude"
+chmod +x "$T/old-tmux/claude"
+for version in 'tmux 3.3' 'tmux 3.3a' 'tmux 4.0' 'tmux next-3.4' 'tmux 03.08' 'tmux 2.9a' 'tmux next-3.2' 'tmux unknown'; do
+  printf '#!/bin/sh\ncase "$1" in -V) echo "%s";; *) exit 88;; esac\n' "$version" > "$T/old-tmux/tmux"
+  version_error=$(PATH="$T/old-tmux:$PATH" timeout 5 "$REPO/bin/ai-team" "$T" </dev/null 2>&1)
+  version_rc=$?
+  case "$version" in
+    'tmux 2.9a'|'tmux next-3.2'|'tmux unknown')
+      check "$version is rejected" "$version_rc" 1
+      check "$version explains requirement" "$(printf '%s' "$version_error" | grep -c 'tmux >= 3.3 required')" 1 ;;
+    *) check "$version passes version guard and reaches the picker" "$(printf '%s' "$version_error" | grep -c 'claude always orchestrates')" 1 ;;
+  esac
+done
+printf '#!/bin/sh\necho "tmux 3.2a"\n' > "$T/old-tmux/tmux"
+PATH="$T/old-tmux:$PATH" "$REPO/bin/ai-team" --help >/dev/null
+check "Help bypasses unsupported tmux" "$?" 0
 newrun() { R="$T/runs/proj/$1"; mkdir -p "$R"; printf 'agy=auto\n' > "$R/team.env"
            printf 'AWAITING TASKS · agy\n' > "$R/agy.log"; export AI_RUN="$R"; }
 

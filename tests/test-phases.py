@@ -19,21 +19,83 @@ spec.loader.exec_module(phases)
 
 class Phases(unittest.TestCase):
     def test_crash_message_counts_and_color_reset(self):
-        source = (ROOT/'bin/ai-team').read_text()
-        message = source.split('  worker_label=workers\n', 1)[1].split('  read -r _', 1)[0]
-        message = 'worker_label=workers\n' + message.replace('\\$', '$').replace('\\\\', '\\')
-        message = message.replace('$(q "$run")', 'saved-run')
         for count in (0, 1, 2):
             for no_color in ('', '1'):
-                env = dict(os.environ, running=str(count), rc='3', NO_COLOR=no_color)
-                script = 'ansi() { [ -n "$NO_COLOR" ] || printf "\\033[31m"; }; T_BAD=bad; T_INK=ink;\n' + message
-                result = subprocess.check_output(['bash', '-c', script], env=env, text=True)
-                self.assertIn(f"{count} {'worker' if count == 1 else 'workers'} still running", result)
-                self.assertIn('Enter closes the team session:', result)
-                if no_color:
-                    self.assertNotIn('\x1b', result)
-                else:
-                    self.assertIn('rc=3\x1b[0m\x1b[31m', result)
+                with tempfile.TemporaryDirectory() as tmp:
+                    run = Path(tmp)
+                    binary = run/'bin'
+                    binary.mkdir()
+                    (binary/'tmux').write_text('#!/bin/sh\ncase "$*" in *pane_width*) echo 120;; *window_zoomed_flag*) echo 0;; esac\n')
+                    (binary/'tmux').chmod(0o755)
+                    for i in range(count):
+                        (run/f'w{i}.status').write_text('running')
+                    (run/'claude.error').write_text('API error: overloaded')
+                    env = dict(os.environ, PATH=str(binary)+':'+os.environ['PATH'],
+                               TMUX_PANE='%1', NO_COLOR=no_color)
+                    result = subprocess.run(['bash', ROOT/'share/crash-screen.sh', run, '3'],
+                                            input='\n', env=env, text=True, capture_output=True, check=True).stdout
+                    self.assertIn(f"{count} {'helper' if count == 1 else 'helpers'} still running", result)
+                    self.assertIn('Enter close session    r restart', result)
+                    self.assertIn('API error: overloaded', result)
+                    if no_color:
+                        self.assertNotIn('\x1b', result)
+                    else:
+                        ink = subprocess.check_output(['bash', '-c', '. "$1"; ansi "$T_INK"',
+                                                       '_', str(ROOT/'share/theme.sh')], text=True)
+                        self.assertIn('rc=3\x1b[0m\n'+ink+'API error: overloaded', result)
+
+    def test_stop_failure_and_crash_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            binary = run / 'bin'
+            binary.mkdir()
+            (binary / 'tmux').write_text('#!/bin/sh\ncase "$*" in *pane_width*) echo 120;; *window_zoomed_flag*) echo 1:0;; *capture-pane*) echo "captured failure";; *resize-pane*) exit 99;; esac\n')
+            (binary / 'tmux').chmod(0o755)
+            env = dict(os.environ, PATH=str(binary)+':'+os.environ['PATH'],
+                       TMUX_PANE='%1', AI_RUN=str(run), NO_COLOR='1')
+            for payload, expected in (({'error': None, 'message': 'rate limit'}, 'rate limit'), ({'error': '   '}, ''), ({}, ''), ([], '')):
+                subprocess.run([ROOT/'bin/ai-claude-state', 'StopFailure'], input=json.dumps(payload),
+                               text=True, env=env, check=True, capture_output=True)
+                self.assertEqual((run/'claude.error').read_text(), expected+'\n')
+            (run/'jobs/codex.1').mkdir(parents=True)
+            (run/'codex.status').write_text('running')
+            (run/'agy.status').write_text('stalled')
+            result = subprocess.run(['bash', ROOT/'share/crash-screen.sh', run, '3'],
+                                    input='R', env=env, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 10)
+            self.assertIn('2 helpers still running', result.stdout)
+            self.assertIn('captured failure', result.stdout)
+            self.assertEqual((run/'claude.restarts').read_text(), '1\n')
+            self.assertEqual((run/'claude.status').read_text(), 'running\n')
+            # Keep stdin open after the arrow so EOF cannot masquerade as Enter.
+            process = subprocess.Popen(['bash', ROOT/'share/crash-screen.sh', run, '3'],
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       text=True, env=env)
+            process.stdin.write('\x1b[A')
+            process.stdin.flush()
+            time.sleep(.15)
+            self.assertIsNone(process.poll())
+            output, error = process.communicate('\n', timeout=5)
+            self.assertEqual(process.returncode, 0, error)
+            self.assertNotIn('\x1b', output)
+
+    def test_crash_preserves_sibling_zoom(self):
+        import uuid
+        socket = 'crash-test-' + uuid.uuid4().hex
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            def tm(*args):
+                return subprocess.check_output(['tmux', '-L', socket, *args], text=True).strip()
+            try:
+                pane = tm('new-session', '-d', '-P', '-F', '#{pane_id}', '-s', 'crash')
+                sibling = tm('split-window', '-P', '-F', '#{pane_id}', '-t', pane)
+                tm('resize-pane', '-Z', '-t', sibling)
+                env = dict(os.environ, TMUX=tm('display', '-p', '#{socket_path}')+',0,0', TMUX_PANE=pane)
+                subprocess.run(['bash', ROOT/'share/crash-screen.sh', run, '3'],
+                               input='\n', text=True, capture_output=True, env=env, check=True)
+                self.assertEqual(tm('display', '-p', '-t', sibling, '#{window_zoomed_flag}:#{pane_active}'), '1:1')
+            finally:
+                subprocess.run(['tmux', '-L', socket, 'kill-server'], capture_output=True)
 
     def test_one_row_plan_shows_current_step(self):
         with tempfile.TemporaryDirectory() as tmp:

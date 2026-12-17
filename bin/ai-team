@@ -57,6 +57,12 @@ clean="${name//[[:cntrl:]]/-}"
 NC='\033[0m'; DIM='\033[2m'; BOLD='\033[1m'; CYAN='\033[0;36m'; RED='\033[0;31m'; GREEN='\033[0;32m'
 
 command -v tmux >/dev/null || { echo "ai-team: tmux missing (sudo apt install tmux)" >&2; exit 1; }
+tmux_version=$(tmux -V)
+if [[ ! "$tmux_version" =~ ^tmux\ (next-)?([0-9]+)\.([0-9]+) ]] ||
+   (( 10#${BASH_REMATCH[2]} < 3 || (10#${BASH_REMATCH[2]} == 3 && 10#${BASH_REMATCH[3]} < 3) )); then
+  echo "ai-team: tmux >= 3.3 required (found $tmux_version)" >&2
+  exit 1
+fi
 command -v claude >/dev/null || { echo "ai-team: claude missing" >&2; exit 1; }
 
 # --- 1. workers + why one is unusable right now (local probes, instant) ---
@@ -355,39 +361,22 @@ $(for key in AI_MEMORY_ENABLED AI_MEMORY_COMMAND QWEN_LOCAL_URL QWEN_LOCAL_MODEL
 done)
 export XDG_CONFIG_HOME=$(q "${XDG_CONFIG_HOME:-$HOME/.config}")
 export AI_CLAUDE_WORKERS=$(q "${AI_CLAUDE_WORKERS:-0}") AI_RUN=$(q "$run") AI_PROJECT=$(q "$project") PATH=$(q "$BIN"):"\$PATH"
+prompt="Read the TEAM mode brief and start with the plan."
+while :; do
 # prompt FIRST: --add-dir / --allowedTools are variadic and would swallow it
-claude "Read the TEAM mode brief and start with the plan." \\
+claude "\$prompt" \\
   -n $(q "team · $name") \\
   --append-system-prompt-file $(q "$run/orchestrator.md") \\
   --settings $(q "$run/hooks.json") \\
   --add-dir $(q "$run") --allowedTools "Bash(ai-task:*)" "Bash(ai-wait:*)" "Bash(ai-verdict:*)"
 rc=\$?
-# Optional connectors never change the orchestrator's result.
+[ "\$rc" -ne 0 ] || break
+bash $(q "$BIN/../share/crash-screen.sh") $(q "$run") "\$rc"
+[ "\$?" -eq 10 ] || break
+prompt="You were restarted after a crash. Read plan.md, verdicts.jsonl, and brief.md in \$AI_RUN. Inspect worker statuses and collect active or unreported jobs through ai-wait before continuing."
+done
+# Connectors run once, only when this session closes.
 python3 -I $(q "$BIN/../share/connectors.py") $(q "$run") $(q "$name")
-# claude exited → the team is done: close worker panes and the session.
-# A crash (rc != 0) keeps the panes until Enter, so the user can read the error and what the helpers did.
-if [ "\$rc" -ne 0 ]; then
-  printf 'failed\\n' > $(q "$run/claude.status")
-  tmux set -p -t "\$TMUX_PANE" @st failed
-  if [ "\$(tmux display -p -t "\$TMUX_PANE" '#{window_zoomed_flag}:#{pane_active}')" = 1:1 ]; then
-    tmux resize-pane -Z -t "\$TMUX_PANE"
-  fi
-  tmux set -w -t "\$TMUX_PANE" @team_layout_focus 0
-  . $(q "$BIN/../share/theme.sh")
-  if [ -n "\${NO_COLOR:-}" ]; then ansi() { :; }; fi
-  running=0
-  for status in $(q "$run")/*.status; do
-    [ -f "\$status" ] || continue
-    [ "\$status" = $(q "$run/claude.status") ] && continue
-    case "\$(cat "\$status")" in running|stalled) running=\$((running+1));; esac
-  done
-  worker_label=workers
-  [ "\$running" -ne 1 ] || worker_label=worker
-  reset=''
-  [ -n "\${NO_COLOR:-}" ] || reset=\$(printf '\\033[0m')
-  printf '\\n%s✗ claude exited with rc=%s%s\\nRun saved: %s\\n%s %s still running. Inspect TEAM and DETAIL before closing.\\nEnter closes the team session: %s' "\$(ansi "\$T_BAD")" "\$rc" "\$reset\$(ansi "\$T_INK")" $(q "$run") "\$running" "\$worker_label" "\$reset"
-  read -r _
-fi
 tmux kill-session -t $(q "$sess")
 EOF
 chmod +x "$run/orchestrator.sh"
@@ -652,6 +641,18 @@ done
 # run-shell expands tmux formats before the shell sees the command: `#` in the path is doubled
 hook="run-shell $(q "$(q "$run/layout.sh")")"
 tmux set-hook -t "$sess" window-resized "${hook//#/##}"
+tmux set -t "$sess" @team_run "$run"
+if [ -z "${NO_COLOR:-}" ]; then
+  tmux set -t "$sess" popup-style "bg=$T_BAR,fg=$T_INK"
+  tmux set -t "$sess" popup-border-style "fg=$T_ACC"
+fi
+state_hook="run-shell -b $(q "python3 -I $(q "$BIN/../share/session-state.py") event")"
+for event in client-detached client-attached client-session-changed; do
+  tmux set-hook -t "$sess" "$event" "${state_hook//#/##}"
+done
+# Session changes run in the destination context. A non-team destination needs
+# this indexed fallback; session-local hooks take precedence inside a team.
+tmux set-hook -g 'client-session-changed[7949]' "${state_hook//#/##}"
 
 # "waiting" / "permission" have their own colour (0.26.0): until now they shared it with "working",
 # and a team waiting for the user looked like a team at work
@@ -690,8 +691,6 @@ tmux set -t "$sess" visual-bell off
 tmux set -w -t "$main" monitor-bell on
 # drawers (zen-term idea): a tool floats over the layout instead of taking a pane. tmux key tables are
 # server-wide, so these two prefix keys exist in every session; both are unbound in a default tmux.
-tmux set -t "$sess" popup-style "bg=$T_BAR,fg=$T_INK"
-tmux set -t "$sess" popup-border-style "fg=$T_RULE2"
 tmux set -t "$sess" popup-border-lines single
 tmux bind-key g display-popup -E -w 90% -h 85% -d '#{pane_current_path}' -T ' git · q close ' \
   'if command -v lazygit >/dev/null; then lazygit; else git status -sb; printf "\nlazygit missing (install from github.com/jesseduffield/lazygit into ~/.local/bin) — Enter closes: "; read -r _; fi'

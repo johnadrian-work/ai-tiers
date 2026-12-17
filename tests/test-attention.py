@@ -423,3 +423,212 @@ with tempfile.TemporaryDirectory() as tmp:
         os.killpg(p.pid,signal.SIGKILL); _,err=p.communicate(); os.close(master)
     assert not err,err
 print('attention: no Python in load_team; empty tmux plan dimensions passed')
+
+
+# Exercise away cursors and the popup single-key attention action.
+import importlib.util
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location('session_state', ROOT / 'share/session-state.py')
+state = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(state)
+
+
+class AwayTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.run = Path(self.temp.name)
+        (self.run / 'plan.md').write_text('- [ ] first\n')
+        (self.run / 'claude.status').write_text('running')
+        (self.run / 'codex.tasks').write_text('1\tstart\t12:00\n')
+        self.before = state.snapshot(self.run)
+
+    def test_silent_without_changes_even_after_long_absence(self):
+        self.before['detached_at'] = 0
+        self.assertEqual(state.summary(self.run, self.before), '')
+
+    def test_all_completions_and_failures_since_cursor(self):
+        with (self.run / 'codex.tasks').open('a') as handle:
+            handle.write('1\tdone\t12:01\n2\tstart\t12:02\n2\tdone\t12:03\n3\ttimeout\t12:04\n')
+        (self.run / 'plan.md').write_text('- [x] first\n')
+        result = state.summary(self.run, self.before)
+        self.assertIn('#1 answered', result)
+        self.assertIn('#2 answered', result)
+        self.assertIn('#3 failed (timeout)', result)
+        self.assertIn('plan 0 → 1/1', result)
+        self.assertIn('u next unseen', result)
+        (self.run / 'codex.1.seen').touch()
+        self.assertIn('#1 answered', state.summary(self.run, self.before))
+
+    def test_plan_comments_and_missing_files(self):
+        (self.run / 'plan.md').write_text('\n# Comment\n- [ ] first\n\n')
+        self.assertEqual(state.summary(self.run, self.before), '')
+        (self.run / 'plan.md').unlink()
+        (self.run / 'claude.status').unlink()
+        (self.run / 'new.tasks').write_text('1\tstart\t12:00\n1\tdone\t12:01\n')
+        self.assertIn('◆ new #1 answered', state.summary(self.run, self.before))
+        self.assertEqual(state.snapshot(self.run)['plan'], [0, 0])
+
+    def test_failure_reasons_and_new_ledger(self):
+        (self.run / 'new.tasks').write_text('1\tfailed\t12:01\n2\tfailed\t12:02\tqueue-timeout\n')
+        result = state.summary(self.run, self.before)
+        self.assertIn('✗ new #1 failed\n', result)
+        self.assertNotIn('failed (failed)', result)
+        self.assertIn('✗ new #2 failed (queue-timeout)', result)
+
+    def test_detached_sessions_precede_blocking_popup_and_fallback(self):
+        other = self.run / 'zzz'
+        other.mkdir()
+        calls = []
+        def tm(*args):
+            calls.append(args)
+            if args[0] == 'list-sessions':
+                return f'$0\t1\t{self.run}\n$1\t0\t{other}'
+            if args[0] == 'show': return '1'
+            if args[0] == 'list-clients': return '/dev/pts/1'
+            if args[0] == 'display':
+                return dimensions if 'window_width' in args[-1] else '@1'
+            if args[0] == 'display-popup':
+                self.assertTrue((other / 'detach.json').exists())
+                self.assertTrue((self.run / 'away-popup').exists())
+            return ''
+        for dimensions, failed in (('100 30', False), ('35 12', False), ('80 9', False), ('100 30', True)):
+            with self.subTest(dimensions=dimensions, failed=failed):
+                calls.clear()
+                (self.run / 'detach.json').write_text(json.dumps(self.before))
+                (self.run / 'new.tasks').write_text('1\tdone\t12:01\n')
+                (self.run / 'claude.status').write_text('failed' if failed else 'running')
+                (self.run / 'away-summary.txt').unlink(missing_ok=True)
+                with patch.object(state, 'tmux', side_effect=tm): state.event()
+                self.assertFalse((self.run / 'detach.json').exists())
+                self.assertFalse((self.run / 'away-popup').exists())
+                self.assertEqual(any(c[0] == 'display-popup' for c in calls), not failed and dimensions == '100 30')
+                self.assertEqual(any(c[0] == 'display-message' for c in calls), not failed and dimensions != '100 30')
+                self.assertEqual((self.run / 'away-summary.txt').exists(), not failed)
+
+    def test_bare_u_jumps_and_other_key_dismisses(self):
+        (self.run / 'away-summary.txt').write_text('Summary')
+        for key in (b'u', b'x'):
+            with patch.object(state.termios, 'tcgetattr', return_value=[]), \
+                 patch.object(state.termios, 'tcsetattr'), patch.object(state.tty, 'setraw'), \
+                 patch.object(state.os, 'read', return_value=key), \
+                 patch.object(state.subprocess, 'run') as command:
+                state.popup(self.run, '@1')
+                self.assertEqual(command.call_count, int(key == b'u'))
+                if key == b'u':
+                    self.assertEqual(command.call_args.args[0][1:], ['--attention', str(self.run), '@1'])
+
+
+class TmuxAwayTests(unittest.TestCase):
+    def test_switch_away_and_popup_on_return(self):
+        import pty
+        import select
+        import uuid
+        socket = 'away-test-' + uuid.uuid4().hex
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory)
+            (run / 'plan.md').write_text('- [ ] First\n')
+            (run / 'claude.status').write_text('running')
+            (run / 'team.env').write_text('codex=review\n')
+            def tm(*args):
+                return subprocess.check_output(['tmux', '-L', socket, *args], text=True).strip()
+            def wait_for(predicate):
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if predicate(): return
+                    time.sleep(.05)
+                self.fail('Timed out waiting for tmux away state')
+            master, slave = pty.openpty()
+            client = None
+            try:
+                tm('new-session', '-d', '-s', 'aaa', '-x', '100', '-y', '30')
+                tm('new-session', '-d', '-s', 'zzz')
+                tm('set', '-t', 'aaa', '@team_run', str(run))
+                command = shlex.join(['python3', '-I', str(ROOT / 'share/session-state.py'), 'event'])
+                hook = 'run-shell -b ' + shlex.quote(command)
+                for event in ('client-attached', 'client-detached', 'client-session-changed'):
+                    tm('set-hook', '-t', 'aaa', event, hook)
+                tm('set-hook', '-g', 'client-session-changed[7949]', hook)
+                client = subprocess.Popen(['tmux', '-L', socket, 'attach', '-t', 'aaa'],
+                    stdin=slave, stdout=slave, stderr=slave, env=dict(os.environ, TERM='xterm-256color'))
+                wait_for(lambda: tm('show', '-qv', '-t', 'aaa', '@team_watched') == '1')
+                self.assertFalse((run / 'detach.json').exists())
+                extra_master, extra_slave = pty.openpty()
+                extra = subprocess.Popen(['tmux', '-L', socket, 'attach', '-t', 'aaa'],
+                    stdin=extra_slave, stdout=extra_slave, stderr=extra_slave,
+                    env=dict(os.environ, TERM='xterm-256color'))
+                try:
+                    wait_for(lambda: tm('display', '-p', '-t', 'aaa', '#{session_attached}') == '2')
+                    tm('detach-client', '-t', os.ttyname(extra_slave))
+                    extra.wait(timeout=5)
+                    wait_for(lambda: tm('display', '-p', '-t', 'aaa', '#{session_attached}') == '1')
+                    self.assertFalse((run / 'detach.json').exists())
+                finally:
+                    if extra.poll() is None: extra.terminate(); extra.wait(timeout=5)
+                    os.close(extra_master)
+                    os.close(extra_slave)
+                tm('switch-client', '-t', 'zzz')
+                wait_for(lambda: (run / 'detach.json').exists())
+                tm('switch-client', '-t', 'aaa')
+                wait_for(lambda: not (run / 'detach.json').exists())
+                self.assertFalse((run / 'away-summary.txt').exists())
+                tm('detach-client', '-t', os.ttyname(slave))
+                client.wait(timeout=5)
+                wait_for(lambda: (run / 'detach.json').exists())
+                (run / 'codex.tasks').write_text('1\tdone\t23:59\n2\tdone\t00:01\n3\ttimeout\t00:02\n')
+                (run / 'codex.status').write_text('failed')
+                (run / 'codex.cur').write_text('3\t0\t0\n')
+                tm('split-window', '-t', 'aaa', shlex.join([str(ROOT/'bin/ai-pane'), '--detail', str(run)]))
+                client = subprocess.Popen(['tmux', '-L', socket, 'attach', '-t', 'aaa'],
+                    stdin=slave, stdout=slave, stderr=slave, env=dict(os.environ, TERM='xterm-256color'))
+                wait_for(lambda: (run / 'away-summary.txt').exists())
+                text = (run / 'away-summary.txt').read_text()
+                self.assertIn('#1 answered', text)
+                self.assertIn('#2 answered', text)
+                self.assertIn('#3 failed (timeout)', text)
+                output = b''
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and b'while you were away' not in output:
+                    if select.select([master], [], [], .1)[0]: output += os.read(master, 65536)
+                self.assertIn(b'while you were away', output)
+                self.assertFalse((run / 'codex.3.seen').exists())
+                os.write(master, b'u')
+                wait_for(lambda: tm('show', '-wqv', '-t', 'aaa', '@team_pin') == 'codex')
+                wait_for(lambda: (run / 'codex.3.seen').exists())
+                # A popup on the first team must not defer the second team's snapshot.
+                other = run / 'zzz'
+                other.mkdir()
+                tm('set', '-t', 'zzz', '@team_run', str(other))
+                tm('switch-client', '-t', 'zzz')
+                wait_for(lambda: tm('show', '-qv', '-t', 'zzz', '@team_watched') == '1')
+                wait_for(lambda: (run / 'detach.json').exists())
+                with (run / 'codex.tasks').open('a') as handle: handle.write('4\tdone\t00:03\n')
+                tm('switch-client', '-t', 'aaa')
+                wait_for(lambda: (run / 'away-popup').exists())
+                self.assertTrue((other / 'detach.json').exists())
+                self.assertFalse((run / 'detach.json').exists())
+                # The marker precedes display-popup; wait for its rendered contents before typing.
+                output = b''
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and b'#4 answered' not in output:
+                    if select.select([master], [], [], .1)[0]: output += os.read(master, 65536)
+                self.assertIn(b'#4 answered', output)
+                os.write(master, b'x')
+                wait_for(lambda: not (run / 'away-popup').exists())
+            finally:
+                subprocess.run(['tmux', '-L', socket, 'kill-server'], capture_output=True)
+                os.close(master)
+                os.close(slave)
+                if client is not None:
+                    if client.poll() is None: client.kill()
+                    client.wait(timeout=5)
+
+
+if __name__ == '__main__':
+    unittest.main()
